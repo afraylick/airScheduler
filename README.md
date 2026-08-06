@@ -12,6 +12,8 @@ Add the integration from **Settings > Devices & services > Add integration > Air
 
 After setup, open **Air Scheduler** from the Home Assistant sidebar.
 
+Home Assistant 2026.3 or newer displays the included Air Scheduler logo in the integrations list, with optimized variants for light and dark themes.
+
 ## Configure in the Panel
 
 The Air Scheduler panel has two working areas:
@@ -136,6 +138,8 @@ entity_id:
 ```
 
 ## Upgrade Notes
+
+Version 0.4.1 adds local light- and dark-theme branding for the Home Assistant integrations list.
 
 Version 0.4.0 adds persistent Vacation settings and vacation mode. Existing stored configurations are upgraded automatically with vacation mode off.
 
