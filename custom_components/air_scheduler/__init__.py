@@ -34,6 +34,7 @@ from .const import (
     CONF_PROFILES,
     CONF_SCHEDULES,
     CONF_TIME,
+    CONF_VACATION_MODE,
     DAY_ALIASES,
     DOMAIN,
     NAME,
@@ -48,17 +49,19 @@ _LOGGER = logging.getLogger(__name__)
 
 DATA_SCHEDULER = "scheduler"
 PANEL_URL_PATH = "air-scheduler"
-PROFILES = ("home", "away", "sleep")
+PROFILES = ("home", "away", "sleep", "vacation")
 FRONTEND_PATH = Path(__file__).parent / "frontend"
 FRONTEND_URL = f"/{DOMAIN}/frontend/air-scheduler-panel.js"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     CONF_APPLY_ON_START: True,
+    CONF_VACATION_MODE: False,
     CONF_ENTITIES: [],
     CONF_PROFILES: {
         "home": {},
         "away": {},
         "sleep": {},
+        "vacation": {},
     },
     CONF_SCHEDULES: [],
 }
@@ -80,6 +83,7 @@ def _normalized_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
     source = _plain_data(config or {})
     normalized = _plain_data(DEFAULT_CONFIG)
     normalized.update(source)
+    normalized[CONF_VACATION_MODE] = bool(normalized.get(CONF_VACATION_MODE, False))
 
     entity_id = normalized.pop(ATTR_ENTITY_ID, None)
     raw_entities = normalized.get(CONF_ENTITIES) or []
@@ -331,7 +335,9 @@ class AirScheduler:
         stored = await self._store.async_load()
         self._config = _normalized_config(stored or DEFAULT_CONFIG)
         self._schedule_next()
-        if self._config.get(CONF_APPLY_ON_START, True):
+        if self._vacation_mode:
+            await self.async_apply_profile("vacation")
+        elif self._config.get(CONF_APPLY_ON_START, True):
             await self.async_apply_current()
 
     async def async_import_entry_config(self, config: Mapping[str, Any] | None) -> None:
@@ -384,12 +390,21 @@ class AirScheduler:
 
     async def async_set_config(self, config: Mapping[str, Any]) -> None:
         """Persist and activate scheduler config."""
+        vacation_was_active = self._vacation_mode
         self._config = _normalized_config(config)
         await self._store.async_save(self._config)
         self._schedule_next()
+        if self._vacation_mode:
+            await self.async_apply_profile("vacation")
+        elif vacation_was_active:
+            await self.async_apply_current()
 
     async def async_apply_current(self) -> None:
         """Apply the most recent scheduled profile for each climate entity."""
+        if self._vacation_mode:
+            await self.async_apply_profile("vacation")
+            return
+
         now = dt_util.now()
         latest_by_entity: dict[str, dict[str, Any]] = {}
 
@@ -505,6 +520,10 @@ class AirScheduler:
 
     async def _async_fire(self, now: datetime) -> None:
         """Apply schedules matching this fire time."""
+        if self._vacation_mode:
+            self._schedule_next(now + timedelta(seconds=1))
+            return
+
         for schedule in self._enabled_schedules():
             if self._schedule_matches(schedule, now):
                 await self.async_apply_profile(
@@ -519,6 +538,10 @@ class AirScheduler:
             self._unsub_timer()
             self._unsub_timer = None
 
+        if self._vacation_mode:
+            _LOGGER.debug("Air Scheduler timers paused while vacation mode is active")
+            return
+
         next_fire = self._next_fire_after(after or dt_util.now())
         if next_fire is None:
             return
@@ -529,6 +552,11 @@ class AirScheduler:
             next_fire,
         )
         _LOGGER.debug("Next Air Scheduler fire time: %s", next_fire)
+
+    @property
+    def _vacation_mode(self) -> bool:
+        """Return whether vacation mode is active."""
+        return bool(self._config.get(CONF_VACATION_MODE, False))
 
     def _next_fire_after(self, after: datetime) -> datetime | None:
         """Return the next schedule datetime after the provided local time."""

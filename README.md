@@ -1,6 +1,6 @@
 # Air Scheduler
 
-Air Scheduler is a Home Assistant custom integration for applying Home, Away, and Sleep climate profiles to multiple thermostats on a schedule.
+Air Scheduler is a Home Assistant custom integration for applying Home, Away, and Sleep climate profiles to multiple thermostats on a schedule, with a persistent Vacation override for holding every thermostat at a static setting.
 
 The scheduler runs in the backend, so schedules keep working even when no dashboard is open. The editor is a custom Home Assistant sidebar panel instead of the integration Configure dialog.
 
@@ -17,9 +17,13 @@ After setup, open **Air Scheduler** from the Home Assistant sidebar.
 The Air Scheduler panel has two working areas:
 
 - **Schedule**: add managed `climate.*` entities, then add schedule segments inside each thermostat section.
-- **State settings**: define Home, Away, and Sleep settings per thermostat.
+- **State settings**: define Home, Away, Sleep, and Vacation settings per thermostat.
 
-Home, Away, and Sleep are global state names, but each state can have different settings for each thermostat. For example, Bedroom Home can be 68-74 while Downstairs Home can be 66-75.
+Home, Away, Sleep, and Vacation are global state names, but each state can have different settings for each thermostat. For example, Bedroom Home can be 68-74 while Downstairs Home can be 66-75.
+
+## Vacation Mode
+
+Configure the Vacation column under **State settings**, then use **Turn on vacation mode** in the panel header. Enabling it immediately applies each thermostat's Vacation settings, pauses scheduled profile changes, and persists across Home Assistant restarts. Turning it off resumes the schedule and immediately applies the currently scheduled profile to each thermostat.
 
 HVAC mode is selected from a dropdown. Temperature fields that do not apply to the selected HVAC mode are disabled, shaded, and are not saved. Fan mode uses suggestions from Home Assistant when available, but also accepts custom values.
 
@@ -45,6 +49,7 @@ The panel stores a config like this:
 ```json
 {
   "apply_on_start": true,
+  "vacation_mode": false,
   "entities": ["climate.bedroom", "climate.downstairs"],
   "profiles": {
     "home": {
@@ -81,6 +86,18 @@ The panel stores a config like this:
         "hvac_mode": "heat_cool",
         "target_temp_low": 65,
         "target_temp_high": 78
+      }
+    },
+    "vacation": {
+      "climate.bedroom": {
+        "hvac_mode": "heat_cool",
+        "target_temp_low": 58,
+        "target_temp_high": 82
+      },
+      "climate.downstairs": {
+        "hvac_mode": "heat_cool",
+        "target_temp_low": 58,
+        "target_temp_high": 82
       }
     }
   },
@@ -119,6 +136,8 @@ entity_id:
 ```
 
 ## Upgrade Notes
+
+Version 0.4.0 adds persistent Vacation settings and vacation mode. Existing stored configurations are upgraded automatically with vacation mode off.
 
 Version 0.3.0 replaces the integration Configure-menu editor with the Air Scheduler sidebar panel and restores one global schedule config with per-thermostat settings.
 

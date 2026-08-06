@@ -1,4 +1,5 @@
-const PROFILES = ["home", "away", "sleep"];
+const SCHEDULE_PROFILES = ["home", "away", "sleep"];
+const PROFILES = [...SCHEDULE_PROFILES, "vacation"];
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const WEEK_VIEW_DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const DAY_LABELS = {
@@ -84,6 +85,7 @@ class AirSchedulerPanel extends HTMLElement {
   _normalizeConfig() {
     this._config = this._config || {};
     this._config.apply_on_start = this._config.apply_on_start !== false;
+    this._config.vacation_mode = this._config.vacation_mode === true;
     this._config.entities = Array.isArray(this._config.entities)
       ? [...new Set(this._config.entities)]
       : [];
@@ -119,7 +121,7 @@ class AirSchedulerPanel extends HTMLElement {
           ),
           name,
           enabled: schedule.enabled !== false,
-          profile: PROFILES.includes(schedule.profile) ? schedule.profile : "home",
+          profile: SCHEDULE_PROFILES.includes(schedule.profile) ? schedule.profile : "home",
           time: schedule.time || "06:30",
           days: this._normalizeDays(schedule.days),
           entities: [entityId],
@@ -418,7 +420,7 @@ class AirSchedulerPanel extends HTMLElement {
           continue;
         }
         const active = findActiveTransition(start);
-        const profile = PROFILES.includes(active.schedule.profile) ? active.schedule.profile : "home";
+        const profile = SCHEDULE_PROFILES.includes(active.schedule.profile) ? active.schedule.profile : "home";
         const blocks = blocksByDay.get(day);
         const previousBlock = blocks[blocks.length - 1];
         if (
@@ -456,6 +458,40 @@ class AirSchedulerPanel extends HTMLElement {
       });
     } catch (err) {
       this._error = err.message || String(err);
+      this._render();
+    }
+  }
+
+  async _setVacationMode(enabled) {
+    this._syncFormToConfig();
+    if (enabled) {
+      const unconfigured = this._config.entities.filter(
+        (entityId) => !Object.keys(this._config.profiles.vacation?.[entityId] || {}).length
+      );
+      if (unconfigured.length) {
+        const names = unconfigured.map((entityId) => this._friendlyName(entityId)).join(", ");
+        this._error = `Add at least one Vacation setting for every thermostat before turning vacation mode on. Missing: ${names}.`;
+        this._collapsedSections.delete("state_settings");
+        this._render();
+        return;
+      }
+    }
+    const previous = this._config.vacation_mode;
+    this._config.vacation_mode = enabled;
+    this._saving = true;
+    this._error = "";
+    this._render();
+    try {
+      this._config = await this._hass.callWS({
+        type: "air_scheduler/config/save",
+        config: this._config,
+      });
+      this._normalizeConfig();
+    } catch (err) {
+      this._config.vacation_mode = previous;
+      this._error = err.message || String(err);
+    } finally {
+      this._saving = false;
       this._render();
     }
   }
@@ -523,6 +559,14 @@ class AirSchedulerPanel extends HTMLElement {
             <p>Profile settings and schedule times for your thermostats.</p>
           </div>
           <div class="header-actions">
+            <button
+              id="vacation-mode"
+              class="vacation-toggle ${this._config.vacation_mode ? "active" : ""}"
+              aria-pressed="${this._config.vacation_mode}"
+              ${this._saving || !this._config.entities.length ? "disabled" : ""}
+            >
+              ${this._config.vacation_mode ? "Turn off vacation mode" : "Turn on vacation mode"}
+            </button>
             <label class="toggle">
               <input type="checkbox" id="apply-on-start" ${this._config.apply_on_start ? "checked" : ""}>
               Apply current schedule on restart
@@ -534,6 +578,12 @@ class AirSchedulerPanel extends HTMLElement {
         </header>
 
         ${this._error ? `<div class="error">${this._escape(this._error)}</div>` : ""}
+        ${this._config.vacation_mode ? `
+          <div class="vacation-banner" role="status">
+            <strong>Vacation mode is on.</strong>
+            Schedules are paused and every thermostat is holding its Vacation setting.
+          </div>
+        ` : ""}
 
         <section>
           <div class="section-head">
@@ -560,6 +610,7 @@ class AirSchedulerPanel extends HTMLElement {
               <h2>State settings</h2>
             </button>
             <div class="profile-actions">
+              <small>Vacation settings are held until vacation mode is turned off.</small>
               <button class="primary" id="save-states" ${this._saving ? "disabled" : ""}>
                 ${this._saving ? "Saving..." : "Apply all state settings"}
               </button>
@@ -749,7 +800,7 @@ class AirSchedulerPanel extends HTMLElement {
           <label>
             <span>State</span>
             <select data-schedule="${index}" data-schedule-field="profile">
-              ${PROFILES.map((profile) => `
+              ${SCHEDULE_PROFILES.map((profile) => `
                 <option value="${profile}" ${schedule.profile === profile ? "selected" : ""}>${profile}</option>
               `).join("")}
             </select>
@@ -778,6 +829,9 @@ class AirSchedulerPanel extends HTMLElement {
   _bindEvents() {
     this.querySelector("#save")?.addEventListener("click", () => this._saveConfig());
     this.querySelector("#save-states")?.addEventListener("click", () => this._saveConfig());
+    this.querySelector("#vacation-mode")?.addEventListener("click", () => {
+      this._setVacationMode(!this._config.vacation_mode);
+    });
     this.querySelectorAll("[data-toggle-section]").forEach((button) => {
       button.addEventListener("click", () => this._toggleSection(button.dataset.toggleSection));
     });
@@ -951,6 +1005,15 @@ class AirSchedulerPanel extends HTMLElement {
           color: var(--text-primary-color);
           border-color: var(--primary-color);
         }
+        button.vacation-toggle {
+          border-color: var(--warning-color, #f0a020);
+          color: var(--warning-color, #f0a020);
+          font-weight: 600;
+        }
+        button.vacation-toggle.active {
+          background: var(--warning-color, #f0a020);
+          color: var(--text-primary-color, #fff);
+        }
         .toggle {
           display: flex;
           align-items: center;
@@ -962,6 +1025,14 @@ class AirSchedulerPanel extends HTMLElement {
           border: 1px solid var(--error-color);
           border-radius: 6px;
           padding: 10px;
+          margin-bottom: 16px;
+        }
+        .vacation-banner {
+          color: var(--primary-text-color);
+          background: color-mix(in srgb, var(--warning-color, #f0a020) 16%, transparent);
+          border: 1px solid var(--warning-color, #f0a020);
+          border-radius: 6px;
+          padding: 12px;
           margin-bottom: 16px;
         }
         .entity-list {
@@ -983,7 +1054,7 @@ class AirSchedulerPanel extends HTMLElement {
         }
         .profile-grid {
           display: grid;
-          grid-template-columns: minmax(180px, 1fr) repeat(3, minmax(240px, 2fr));
+          grid-template-columns: minmax(180px, 1fr) repeat(4, minmax(240px, 2fr));
           gap: 1px;
           background: var(--divider-color);
           border: 1px solid var(--divider-color);
@@ -1227,7 +1298,7 @@ class AirSchedulerPanel extends HTMLElement {
             justify-content: flex-start;
           }
           .profile-grid {
-            grid-template-columns: 160px repeat(3, 220px);
+            grid-template-columns: 160px repeat(4, 220px);
           }
         }
       </style>

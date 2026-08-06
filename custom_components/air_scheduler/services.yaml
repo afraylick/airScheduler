@@ -19,6 +19,7 @@ apply_profile:
             - home
             - away
             - sleep
+            - vacation
     entity_id:
       required: false
       selector:

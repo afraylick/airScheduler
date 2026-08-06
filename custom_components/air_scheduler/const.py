@@ -18,6 +18,7 @@ CONF_TARGET_TEMP_HIGH = "target_temp_high"
 CONF_TARGET_TEMP_LOW = "target_temp_low"
 CONF_TEMPERATURE = "temperature"
 CONF_TIME = "time"
+CONF_VACATION_MODE = "vacation_mode"
 
 SERVICE_APPLY_PROFILE = "apply_profile"
 SERVICE_RELOAD = "reload"

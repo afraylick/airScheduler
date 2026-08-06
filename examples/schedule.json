@@ -1,5 +1,6 @@
 {
   "apply_on_start": true,
+  "vacation_mode": false,
   "entities": ["climate.bedroom", "climate.downstairs"],
   "profiles": {
     "home": {
@@ -36,6 +37,18 @@
         "hvac_mode": "heat_cool",
         "target_temp_low": 65,
         "target_temp_high": 78
+      }
+    },
+    "vacation": {
+      "climate.bedroom": {
+        "hvac_mode": "heat_cool",
+        "target_temp_low": 58,
+        "target_temp_high": 82
+      },
+      "climate.downstairs": {
+        "hvac_mode": "heat_cool",
+        "target_temp_low": 58,
+        "target_temp_high": 82
       }
     }
   },
