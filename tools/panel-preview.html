@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Air Scheduler · local preview</title>
+<style>
+html,body{margin:0;height:100%;font-family:system-ui,sans-serif;background:#f4f6f8;color:#202e3c}body{display:flex;flex-direction:column}.preview-tools{padding:8px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;background:#e6f4f5;border-bottom:1px solid #ccdfe2}.preview-tools button{font:inherit;padding:6px 9px;border:1px solid #b5cdd0;background:white;border-radius:5px;cursor:pointer}.preview-tools>strong{margin-right:auto}air-scheduler-panel{flex:1;min-height:0}.dark{--primary-background-color:#11161c;--card-background-color:#1a222b;--primary-text-color:#e6edf4;--secondary-text-color:#a5b4c4;--divider-color:#33404d;color-scheme:dark}.dark .preview-tools{background:#173e46;color:#e6edf4}.dark .preview-tools button{background:#1a222b;color:#e6edf4;border-color:#33404d}
+</style></head><body>
+<div class="preview-tools"><strong>Local preview · Demo data · No Home Assistant connection</strong><button id="theme">Light / dark</button><button id="live">Simulate thermostat update</button><button id="fail">Fail next save</button><button id="reset">Reset demo</button><span id="audit" role="status"></span></div>
+<air-scheduler-panel></air-scheduler-panel>
+<script type="module">
+import '../custom_components/air_scheduler/frontend/air-scheduler-panel.js';
+// HA supplies this element in production. This fallback is only for local previews.
+customElements.define('ha-icon',class extends HTMLElement{connectedCallback(){this.style.alignItems='center';this.style.justifyContent='center';this.textContent=({'menu':'☰','power':'⏻','check':'✓','plus':'+','airplane':'✈','snowflake':'❄','white-balance-sunny':'☼','calendar-month':'▦','tune':'☷','cog-outline':'⚙','thermostat':'♧','home-outline':'⌂','exit-run':'↗','weather-night':'☾','trash-can-outline':'⌫','content-copy':'⧉'})[this.getAttribute('icon').replace('mdi:','')]||'•';}});
+const panel=document.querySelector('air-scheduler-panel');
+const entities=['climate.downstairs','climate.bedroom','climate.office'];
+const profiles={home:{},away:{},sleep:{},vacation:{}};
+for(const id of entities){for(const [profile,pair] of Object.entries({home:[68,74],away:[62,80],sleep:[65,72],vacation:[58,82]})){profiles[profile][id]={hvac_mode:'heat_cool',target_temp_low:pair[0],target_temp_high:pair[1],fan_mode:'auto'};}}
+profiles.home['climate.office']={hvac_mode:'cool',temperature:74,fan_mode:'auto'};
+const schedules=entities.flatMap((id,i)=>[
+{id:`${i}_morning`,name:'Morning at home',time:'06:30',profile:'home',days:['mon','tue','wed','thu','fri'],entities:[id]},
+{id:`${i}_away`,name:'Out for the day',time:'08:30',profile:'away',days:['mon','tue','wed','thu','fri'],entities:[id]},
+{id:`${i}_evening`,name:'Evening at home',time:'17:00',profile:'home',days:['mon','tue','wed','thu','fri'],entities:[id]},
+{id:`${i}_sleep`,name:'Wind down',time:'22:00',profile:'sleep',entities:[id]},
+{id:`${i}_weekend`,name:'Weekend morning',time:'08:00',profile:'home',days:['sat','sun'],entities:[id]},
+]);
+const initial={apply_on_start:true,vacation_mode:false,entities,profiles,schedules};
+let saved=structuredClone(initial), fail=false, dark=false,updates=0;
+window.previewSaves=[];
+const hass={config:{unit_system:{temperature:'°F'},time_zone:'America/New_York'},themes:{darkMode:false},states:Object.fromEntries(entities.map((id,i)=>[id,{state:i===2?'cool':'heat_cool',attributes:{friendly_name:['Downstairs','Bedroom','Office'][i],current_temperature:[71.2,69.8,70.4][i],hvac_action:i?'idle':'cooling',hvac_modes:i===2?['off','cool','auto','fan_only','dry']:['off','heat','cool','heat_cool'],fan_modes:['auto','on','circulate'],min_temp:45,max_temp:90,target_temp_step:.5,temperature_unit:'°F'}}])),callWS:async(msg)=>{
+ if(msg.type.endsWith('/config/get'))return structuredClone(saved);
+ if(msg.type.endsWith('/disable')){
+  if(fail){fail=false;throw new Error('Demo storage failure. Air Scheduler could not be turned off.');}
+  saved.enabled=false;
+  document.querySelector('#audit').textContent='Scheduler off · Draft edits not saved';
+  return structuredClone(saved);
+ }
+ if(msg.type.endsWith('/config/save')){
+  if(fail){fail=false;throw new Error('Demo storage failure. Your changes were not saved.');}
+  saved=structuredClone(msg.config);saved.profiles=saved.seasonal_profiles[saved.season];
+  window.previewSaves.push(structuredClone(saved));
+  document.querySelector('#audit').textContent=`Saved · ${saved.season} · Scheduler ${saved.enabled?'on':'off'}`;
+  return structuredClone(saved);
+ }
+ if(msg.type.endsWith('/profile/apply'))return {applied:true};
+ throw new Error('Unsupported preview message');
+}};
+panel.hass=hass;
+document.querySelector('#theme').onclick=()=>{dark=!dark;document.body.classList.toggle('dark',dark);hass.themes.darkMode=dark;panel.hass={...hass};};
+document.querySelector('#live').onclick=()=>{updates++;hass.states['climate.downstairs'].attributes.current_temperature=71.2+updates/10;panel.hass={...hass};document.querySelector('#audit').textContent='Received a simulated state update';};
+document.querySelector('#fail').onclick=()=>{fail=true;document.querySelector('#audit').textContent='Next save will fail';};
+document.querySelector('#reset').onclick=()=>location.reload();
+</script></body></html>

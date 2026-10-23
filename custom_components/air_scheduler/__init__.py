@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import Lock
 from collections.abc import Callable, Mapping
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -18,6 +19,7 @@ except ImportError:  # pragma: no cover - compatibility with older HA cores
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.helpers.storage import Store
@@ -33,6 +35,8 @@ from .const import (
     CONF_PROFILE,
     CONF_PROFILES,
     CONF_SCHEDULES,
+    CONF_SEASON,
+    CONF_SEASONAL_PROFILES,
     CONF_TIME,
     CONF_VACATION_MODE,
     DAY_ALIASES,
@@ -50,10 +54,13 @@ _LOGGER = logging.getLogger(__name__)
 DATA_SCHEDULER = "scheduler"
 PANEL_URL_PATH = "air-scheduler"
 PROFILES = ("home", "away", "sleep", "vacation")
+SEASONS = ("summer", "winter")
 FRONTEND_PATH = Path(__file__).parent / "frontend"
-FRONTEND_URL = f"/{DOMAIN}/frontend/air-scheduler-panel.js"
+FRONTEND_URL = f"/{DOMAIN}/frontend/air-scheduler-panel.js?v=0.5.0"
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    CONF_ENABLED: True,
+    CONF_SEASON: "summer",
     CONF_APPLY_ON_START: True,
     CONF_VACATION_MODE: False,
     CONF_ENTITIES: [],
@@ -83,6 +90,9 @@ def _normalized_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
     source = _plain_data(config or {})
     normalized = _plain_data(DEFAULT_CONFIG)
     normalized.update(source)
+    normalized[CONF_ENABLED] = normalized.get(CONF_ENABLED) is not False
+    season = normalized.get(CONF_SEASON)
+    normalized[CONF_SEASON] = season if season in SEASONS else "summer"
     normalized[CONF_VACATION_MODE] = bool(normalized.get(CONF_VACATION_MODE, False))
 
     entity_id = normalized.pop(ATTR_ENTITY_ID, None)
@@ -93,13 +103,28 @@ def _normalized_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
         raw_entities.append(entity_id)
     normalized[CONF_ENTITIES] = list(dict.fromkeys(raw_entities))
 
-    normalized[CONF_PROFILES] = normalized.get(CONF_PROFILES) or {}
-    for profile in PROFILES:
-        raw_settings = normalized[CONF_PROFILES].get(profile, {})
-        normalized[CONF_PROFILES][profile] = _normalized_profile_settings(
-            raw_settings,
-            normalized[CONF_ENTITIES],
-        )
+    # Existing installations start with identical, independent seasonal settings.
+    # The seasonal map is authoritative; profiles remains an active-season view
+    # for callers using the original configuration format.
+    legacy_profiles = normalized.get(CONF_PROFILES) or {}
+    if not isinstance(legacy_profiles, dict):
+        legacy_profiles = {}
+    raw_seasons = normalized.get(CONF_SEASONAL_PROFILES) or {}
+    if not isinstance(raw_seasons, dict):
+        raw_seasons = {}
+    seasonal_profiles = {}
+    for item in SEASONS:
+        raw_profiles = raw_seasons.get(item, legacy_profiles)
+        if not isinstance(raw_profiles, dict):
+            raw_profiles = {}
+        seasonal_profiles[item] = {
+            profile: _normalized_profile_settings(
+                raw_profiles.get(profile, {}), normalized[CONF_ENTITIES]
+            )
+            for profile in PROFILES
+        }
+    normalized[CONF_SEASONAL_PROFILES] = seasonal_profiles
+    normalized[CONF_PROFILES] = seasonal_profiles[normalized[CONF_SEASON]]
 
     normalized[CONF_SCHEDULES] = [
         _normalized_schedule(schedule, normalized[CONF_ENTITIES])
@@ -262,6 +287,20 @@ def _register_websocket_commands(hass: HomeAssistant) -> None:
     """Register websocket commands used by the custom panel."""
 
     @websocket_api.websocket_command(
+        {vol.Required("type"): f"{DOMAIN}/disable"}
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def websocket_disable(
+        hass: HomeAssistant,
+        connection: websocket_api.ActiveConnection,
+        msg: dict[str, Any],
+    ) -> None:
+        scheduler: AirScheduler = hass.data[DOMAIN][DATA_SCHEDULER]
+        await scheduler.async_disable()
+        connection.send_result(msg["id"], scheduler.config)
+
+    @websocket_api.websocket_command(
         {
             vol.Required("type"): f"{DOMAIN}/config/get",
         }
@@ -311,6 +350,7 @@ def _register_websocket_commands(hass: HomeAssistant) -> None:
         connection.send_result(msg["id"], {"applied": True})
 
     websocket_api.async_register_command(hass, websocket_get_config)
+    websocket_api.async_register_command(hass, websocket_disable)
     websocket_api.async_register_command(hass, websocket_save_config)
     websocket_api.async_register_command(hass, websocket_apply_profile)
 
@@ -324,6 +364,7 @@ class AirScheduler:
         self._store = store
         self._config = _plain_data(DEFAULT_CONFIG)
         self._unsub_timer: Callable[[], None] | None = None
+        self._lock = Lock()
 
     @property
     def config(self) -> dict[str, Any]:
@@ -332,13 +373,16 @@ class AirScheduler:
 
     async def async_reload(self) -> None:
         """Reload configuration from storage."""
-        stored = await self._store.async_load()
-        self._config = _normalized_config(stored or DEFAULT_CONFIG)
-        self._schedule_next()
-        if self._vacation_mode:
-            await self.async_apply_profile("vacation")
-        elif self._config.get(CONF_APPLY_ON_START, True):
-            await self.async_apply_current()
+        async with self._lock:
+            stored = await self._store.async_load()
+            self._config = _normalized_config(stored or DEFAULT_CONFIG)
+            self._schedule_next()
+            if not self._enabled:
+                return
+            if self._vacation_mode:
+                await self._async_apply_profile("vacation")
+            elif self._config.get(CONF_APPLY_ON_START, True):
+                await self._async_apply_current()
 
     async def async_import_entry_config(self, config: Mapping[str, Any] | None) -> None:
         """Import old config-entry options into the global storage config."""
@@ -363,11 +407,13 @@ class AirScheduler:
             if entity_id not in merged[CONF_ENTITIES]:
                 merged[CONF_ENTITIES].append(entity_id)
                 changed = True
-            for profile in PROFILES:
-                settings = imported.get(CONF_PROFILES, {}).get(profile, {}).get(entity_id)
-                if settings and not merged[CONF_PROFILES][profile].get(entity_id):
-                    merged[CONF_PROFILES][profile][entity_id] = settings
-                    changed = True
+            for season in SEASONS:
+                for profile in PROFILES:
+                    settings = imported[CONF_SEASONAL_PROFILES][season][profile].get(entity_id)
+                    target = merged[CONF_SEASONAL_PROFILES][season][profile]
+                    if settings and not target.get(entity_id):
+                        target[entity_id] = settings
+                        changed = True
 
         existing_schedule_ids = {
             schedule.get("id")
@@ -388,21 +434,55 @@ class AirScheduler:
         if changed:
             await self.async_set_config(merged)
 
+    async def async_disable(self) -> None:
+        """Stop scheduling without accepting or validating a panel's draft edits."""
+        async with self._lock:
+            disabled = _normalized_config(self._config)
+            disabled[CONF_ENABLED] = False
+            await self._store.async_save(disabled)
+            self._config = disabled
+            self._schedule_next()
+
     async def async_set_config(self, config: Mapping[str, Any]) -> None:
         """Persist and activate scheduler config."""
-        vacation_was_active = self._vacation_mode
-        self._config = _normalized_config(config)
-        await self._store.async_save(self._config)
-        self._schedule_next()
-        if self._vacation_mode:
-            await self.async_apply_profile("vacation")
-        elif vacation_was_active:
-            await self.async_apply_current()
+        async with self._lock:
+            normalized = _normalized_config(config)
+            if normalized[CONF_ENABLED] and normalized[CONF_VACATION_MODE]:
+                missing = [
+                    entity for entity in normalized[CONF_ENTITIES]
+                    if not normalized[CONF_PROFILES]["vacation"].get(entity)
+                ]
+                if missing:
+                    raise HomeAssistantError(
+                        "Configure Vacation settings for every thermostat in the selected "
+                        f"season first. Missing: {', '.join(missing)}"
+                    )
+            vacation_was_active = self._vacation_mode
+            enabled_was_active = self._enabled
+            season_changed = self._config.get(CONF_SEASON) != normalized[CONF_SEASON]
+            # Do not activate a draft if persistence fails. Serializing controls and
+            # callbacks also prevents an in-flight old-season event from applying later.
+            await self._store.async_save(normalized)
+            self._config = normalized
+            self._schedule_next()
+            if not self._enabled:
+                return
+            if self._vacation_mode:
+                await self._async_apply_profile("vacation")
+            elif vacation_was_active or not enabled_was_active or season_changed:
+                await self._async_apply_current()
 
     async def async_apply_current(self) -> None:
         """Apply the most recent scheduled profile for each climate entity."""
+        async with self._lock:
+            await self._async_apply_current()
+
+    async def _async_apply_current(self) -> None:
+        """Apply current settings while holding the scheduler lock."""
+        if not self._enabled:
+            return
         if self._vacation_mode:
-            await self.async_apply_profile("vacation")
+            await self._async_apply_profile("vacation")
             return
 
         now = dt_util.now()
@@ -415,14 +495,14 @@ class AirScheduler:
 
             for entity_id in self._schedule_entities(schedule):
                 current = latest_by_entity.get(entity_id)
-                if current is None or last_fire > current["last_fire"]:
+                if current is None or last_fire >= current["last_fire"]:
                     latest_by_entity[entity_id] = {
                         "last_fire": last_fire,
                         "profile": schedule[CONF_PROFILE],
                     }
 
         for entity_id, item in latest_by_entity.items():
-            await self.async_apply_profile(item["profile"], [entity_id])
+            await self._async_apply_profile(item["profile"], [entity_id])
 
     async def async_apply_profile(
         self,
@@ -430,6 +510,17 @@ class AirScheduler:
         entity_ids: list[str] | None = None,
     ) -> None:
         """Apply a named profile to selected climate entities."""
+        async with self._lock:
+            if not self._enabled:
+                raise HomeAssistantError("Air Scheduler is off. Turn it on before applying a profile.")
+            await self._async_apply_profile(profile, entity_ids)
+
+    async def _async_apply_profile(
+        self, profile: str, entity_ids: list[str] | None = None
+    ) -> None:
+        """Apply a profile while holding the scheduler lock."""
+        if not self._enabled:
+            return
         profiles = self._config.get(CONF_PROFILES, {})
         profile_settings = profiles.get(profile)
         if not isinstance(profile_settings, dict):
@@ -520,17 +611,16 @@ class AirScheduler:
 
     async def _async_fire(self, now: datetime) -> None:
         """Apply schedules matching this fire time."""
-        if self._vacation_mode:
+        async with self._lock:
+            if not self._enabled or self._vacation_mode:
+                self._schedule_next(now + timedelta(seconds=1))
+                return
+            for schedule in self._enabled_schedules():
+                if self._schedule_matches(schedule, now):
+                    await self._async_apply_profile(
+                        schedule[CONF_PROFILE], self._schedule_entities(schedule)
+                    )
             self._schedule_next(now + timedelta(seconds=1))
-            return
-
-        for schedule in self._enabled_schedules():
-            if self._schedule_matches(schedule, now):
-                await self.async_apply_profile(
-                    schedule[CONF_PROFILE],
-                    self._schedule_entities(schedule),
-                )
-        self._schedule_next(now + timedelta(seconds=1))
 
     def _schedule_next(self, after: datetime | None = None) -> None:
         """Schedule the next matching profile change."""
@@ -538,8 +628,8 @@ class AirScheduler:
             self._unsub_timer()
             self._unsub_timer = None
 
-        if self._vacation_mode:
-            _LOGGER.debug("Air Scheduler timers paused while vacation mode is active")
+        if not self._enabled or self._vacation_mode:
+            _LOGGER.debug("Air Scheduler timers paused while off or in vacation mode")
             return
 
         next_fire = self._next_fire_after(after or dt_util.now())
@@ -552,6 +642,11 @@ class AirScheduler:
             next_fire,
         )
         _LOGGER.debug("Next Air Scheduler fire time: %s", next_fire)
+
+    @property
+    def _enabled(self) -> bool:
+        """Return whether Air Scheduler may control thermostats."""
+        return self._config.get(CONF_ENABLED, True) is not False
 
     @property
     def _vacation_mode(self) -> bool:

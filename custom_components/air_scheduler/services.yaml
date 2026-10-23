@@ -1,6 +1,6 @@
 set_config:
   name: Set config
-  description: Replace the persisted Air Scheduler configuration.
+  description: Replace the persisted configuration, including enabled, season, shared schedules and seasonal_profiles.
   fields:
     config:
       required: true
@@ -9,7 +9,7 @@ set_config:
 
 apply_profile:
   name: Apply profile
-  description: Apply one climate profile immediately.
+  description: Apply one profile from the selected season immediately. Reports an error while Air Scheduler is off.
   fields:
     profile:
       required: true

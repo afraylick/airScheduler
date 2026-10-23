@@ -16,23 +16,50 @@ Home Assistant 2026.3 or newer displays the included Air Scheduler logo in the i
 
 ## Configure in the Panel
 
-The Air Scheduler panel has two working areas:
+The Timeline interface has three working areas:
 
-- **Schedule**: add managed `climate.*` entities, then add schedule segments inside each thermostat section.
-- **State settings**: define Home, Away, Sleep, and Vacation settings per thermostat.
+- **Schedule**: select a thermostat to see its weekly timeline and edit a segment beside it. On mobile, the timeline becomes a segment list with the editor below. Add, duplicate, disable or remove segments, then **Save** to activate edits.
+- **State settings**: edit Home, Away, Sleep and Vacation settings for the selected thermostat and season. HVAC and fan suggestions come from the entity. Preset mode and humidity are under Advanced settings.
+- **Thermostats**: add or remove managed `climate.*` entities. Removing a thermostat removes its schedule segments and both seasons’ settings when saved.
 
-Home, Away, Sleep, and Vacation are global state names, but each state can have different settings for each thermostat. For example, Bedroom Home can be 68-74 while Downstairs Home can be 66-75.
+Thermostat cards show the current temperature and HVAC action from Home Assistant. The scheduled profile label is calculated from the weekly schedule in HA’s configured timezone; it does not claim that a thermostat has confirmed those settings. Live state updates preserve edits in progress. The panel follows the Home Assistant theme and keeps HA’s sidebar menu available on phones.
+
+## Editing Safeguards
+
+**Revert** appears beside Save only while you have unsaved changes. It restores the last saved configuration without sending thermostat commands. If you turned Air Scheduler off, Revert keeps it off.
+
+Deleting a segment or removing a thermostat shows a compact **Undo** message. Undo restores deleted segments, thermostat settings in both seasons, and affected schedules while preserving unrelated edits. You can undo the last 20 deletions until you Save or Revert; it does not recover deletions from earlier sessions.
+
+If two enabled segments assign different profiles to the same thermostat at the same time on overlapping days, an inline warning identifies the conflict. Resolve the time, days or enabled state before saving. Identical-profile duplicates and segments on different days or thermostats are permitted.
+
+The master Off switch works independently of draft validation: it stops scheduling without saving incomplete or conflicting edits. Those edits remain available to fix or Revert.
+
+## Summer and Winter
+
+Summer and Winter share **one weekly schedule**. Each season stores independent Home, Away, Sleep and Vacation settings for every thermostat. For example, Home can cool to 74 in Summer and heat to 68 in Winter, at the same scheduled times.
+
+The season control saves all pending edits and, while Air Scheduler is on, immediately applies the selected season’s currently scheduled profile (or Vacation settings if Vacation mode is on). Seasons are selected manually; they do not change automatically with the calendar.
+
+Upgrading copies existing profiles into both seasons independently, selects Summer, and leaves scheduling enabled. This preserves existing temperatures and HVAC modes; it does not automatically convert either season to heating or cooling. Customize each season in State settings.
+
+## Scheduler On / Off
+
+The header switch is the persistent master control for Air Scheduler. **Off stops timers and all scheduler profile actions while leaving thermostats at their current settings.** It does not power off HVAC equipment. Off survives HA restarts, and the manual `apply_profile` service reports an error while off.
+
+Turning Air Scheduler back on immediately applies the selected season’s current scheduled profile, even if Apply current schedule on HA restart is unchecked. If Vacation mode is enabled, it restores the selected season’s Vacation hold instead. You can edit configuration while off.
+
+Turning Off saves only the power state and keeps unfinished edits in the panel. Turning On, season changes and Vacation controls save pending edits immediately. Ordinary schedule and state-setting edits use the Save button.
 
 ## Vacation Mode
 
-Configure the Vacation column under **State settings**, then use **Turn on vacation mode** in the panel header. Enabling it immediately applies each thermostat's Vacation settings, pauses scheduled profile changes, and persists across Home Assistant restarts. Turning it off resumes the schedule and immediately applies the currently scheduled profile to each thermostat.
+Configure the Vacation card for each season under **State settings**, then use **Vacation** in the panel header. Enabling it while Air Scheduler is on immediately applies each thermostat's selected-season Vacation settings, pauses scheduled profile changes, and persists across Home Assistant restarts. Turning Vacation off while Air Scheduler is on resumes the schedule and immediately applies the currently scheduled profile to each thermostat.
 
-HVAC mode is selected from a dropdown. Temperature fields that do not apply to the selected HVAC mode are disabled, shaded, and are not saved. Fan mode uses suggestions from Home Assistant when available, but also accepts custom values.
+HVAC mode is selected from a dropdown. Only temperature fields that apply to the selected HVAC mode are shown and saved. Decimal steps and limits follow the entity when available. Fan mode uses suggestions from Home Assistant when available, but also accepts custom values.
 
 Compatibility notes:
 
-- Frigidaire AC units from `bm1549/home-assistant-frigidaire` expose `off`, `cool`, `auto`, `fan_only`, and `dry`, with single target temperature and fan modes. Use `Temp` rather than `Low`/`High`.
-- Ecobee through HomeKit can expose `heat`, `cool`, `heat_cool`, and `off` depending on HomeKit characteristics. Use `Temp` for `heat`/`cool`, and `Low`/`High` for `heat_cool`.
+- Frigidaire AC units from `bm1549/home-assistant-frigidaire` expose `off`, `cool`, `auto`, `fan_only`, and `dry`, with single target temperature and fan modes. Use the single Target field.
+- Ecobee through HomeKit can expose `heat`, `cool`, `heat_cool`, and `off` depending on HomeKit characteristics. Use Target for `heat`/`cool`, and Heat to / Cool to for `heat_cool`.
 
 Schedule segments choose:
 
@@ -40,95 +67,104 @@ Schedule segments choose:
 - what time to apply it,
 - which days it runs.
 
-Each schedule segment belongs to the thermostat section where it was created.
+Each schedule segment belongs to the thermostat selected when it was created.
 
 Each thermostat also shows a Sunday-through-Saturday vertical week view. The view treats a segment as active from its start time until the next enabled segment for that thermostat, so you can quickly scan which Home, Away, or Sleep profile is active throughout the week.
 
 ## Config Shape
 
-The panel stores a config like this:
+Use the shared `schedules` array and the seasonal profile map. A complete two-thermostat example is in [examples/schedule.json](examples/schedule.json).
 
 ```json
 {
+  "enabled": true,
+  "season": "summer",
   "apply_on_start": true,
   "vacation_mode": false,
-  "entities": ["climate.bedroom", "climate.downstairs"],
-  "profiles": {
-    "home": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 68,
-        "target_temp_high": 74
+  "entities": [
+    "climate.bedroom"
+  ],
+  "seasonal_profiles": {
+    "summer": {
+      "home": {
+        "climate.bedroom": {
+          "hvac_mode": "cool",
+          "temperature": 74
+        }
       },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 66,
-        "target_temp_high": 75
+      "away": {
+        "climate.bedroom": {
+          "hvac_mode": "cool",
+          "temperature": 80
+        }
+      },
+      "sleep": {
+        "climate.bedroom": {
+          "hvac_mode": "cool",
+          "temperature": 72
+        }
+      },
+      "vacation": {
+        "climate.bedroom": {
+          "hvac_mode": "cool",
+          "temperature": 82
+        }
       }
     },
-    "away": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 62,
-        "target_temp_high": 80
+    "winter": {
+      "home": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 68
+        }
       },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 60,
-        "target_temp_high": 82
-      }
-    },
-    "sleep": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 64,
-        "target_temp_high": 76
+      "away": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 62
+        }
       },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 65,
-        "target_temp_high": 78
-      }
-    },
-    "vacation": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 58,
-        "target_temp_high": 82
+      "sleep": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 65
+        }
       },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 58,
-        "target_temp_high": 82
+      "vacation": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 58
+        }
       }
     }
   },
   "schedules": [
     {
-      "id": "weekday_morning_home",
-      "name": "Weekday morning",
+      "id": "bedroom_morning",
+      "name": "Morning at home",
       "enabled": true,
-      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "days": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri"
+      ],
       "time": "06:30",
       "profile": "home",
-      "entities": ["climate.bedroom"]
-    },
-    {
-      "id": "downstairs_weekday_morning_home",
-      "name": "Weekday morning",
-      "enabled": true,
-      "days": ["mon", "tue", "wed", "thu", "fri"],
-      "time": "06:30",
-      "profile": "home",
-      "entities": ["climate.downstairs"]
+      "entities": [
+        "climate.bedroom"
+      ]
     }
   ]
 }
 ```
 
+Configuration responses also contain `profiles`, an active-season projection retained for compatibility. When `seasonal_profiles` is supplied it is authoritative; edit that map, not the derived `profiles` projection. Legacy configs containing only `profiles` remain accepted and are copied into both seasons.
+
 ## Manual Override
 
-Call `air_scheduler.apply_profile` to apply a profile immediately:
+While Air Scheduler is on, call `air_scheduler.apply_profile` to immediately apply a profile from the selected season:
 
 ```yaml
 profile: sleep
@@ -139,6 +175,9 @@ entity_id:
 
 ## Upgrade Notes
 
+Version 0.5.0 adds the responsive Timeline panel, separate Summer/Winter profiles with one shared schedule, and a persistent master on/off switch. Existing profiles are copied to both seasons; existing schedules and Vacation mode are retained. Restart Home Assistant and refresh the browser after updating.
+
+
 Version 0.4.1 adds local light- and dark-theme branding for the Home Assistant integrations list.
 
 Version 0.4.0 adds persistent Vacation settings and vacation mode. Existing stored configurations are upgraded automatically with vacation mode off.
@@ -146,3 +185,11 @@ Version 0.4.0 adds persistent Vacation settings and vacation mode. Existing stor
 Version 0.3.0 replaces the integration Configure-menu editor with the Air Scheduler sidebar panel and restores one global schedule config with per-thermostat settings.
 
 Current panel builds schedule segments under each thermostat. Older schedule entries that target multiple thermostats are split into one segment per thermostat when edited in the panel.
+
+## Local Validation
+
+Run `python3 -m unittest discover -s tests -v`, `node tests/frontend.test.cjs` and `node --check custom_components/air_scheduler/frontend/air-scheduler-panel.js`.
+
+The scheduler tests load the real integration with fake HA clock, storage and services. They cover seasonal migration, profile selection, restart/off/Vacation behavior, timer callbacks, persistence failure and concurrent controls. They do not replace testing on a live HA installation.
+
+For a browser preview, run `python3 -m http.server 8767 --bind 127.0.0.1` from the repository and open `http://127.0.0.1:8767/tools/panel-preview.html`. This runs the production panel against demo data; it does not connect to HA or real thermostats. The preview includes theme, live-update and failed-save controls.

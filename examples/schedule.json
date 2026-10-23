@@ -1,84 +1,62 @@
 {
+  "enabled": true,
+  "season": "summer",
   "apply_on_start": true,
   "vacation_mode": false,
-  "entities": ["climate.bedroom", "climate.downstairs"],
-  "profiles": {
-    "home": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 68,
-        "target_temp_high": 74
-      },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 66,
-        "target_temp_high": 75
-      }
-    },
-    "away": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 62,
-        "target_temp_high": 80
-      },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 60,
-        "target_temp_high": 82
-      }
-    },
-    "sleep": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 64,
-        "target_temp_high": 76
-      },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 65,
-        "target_temp_high": 78
-      }
-    },
-    "vacation": {
-      "climate.bedroom": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 58,
-        "target_temp_high": 82
-      },
-      "climate.downstairs": {
-        "hvac_mode": "heat_cool",
-        "target_temp_low": 58,
-        "target_temp_high": 82
-      }
-    }
-  },
+  "entities": [
+    "climate.bedroom",
+    "climate.downstairs"
+  ],
   "schedules": [
     {
       "id": "weekday_morning_home",
       "name": "Weekday morning",
       "enabled": true,
-      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "days": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri"
+      ],
       "time": "06:30",
       "profile": "home",
-      "entities": ["climate.bedroom", "climate.downstairs"]
+      "entities": [
+        "climate.bedroom",
+        "climate.downstairs"
+      ]
     },
     {
       "id": "weekday_leave",
       "name": "Weekday leave",
       "enabled": true,
-      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "days": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri"
+      ],
       "time": "08:15",
       "profile": "away",
-      "entities": ["climate.bedroom", "climate.downstairs"]
+      "entities": [
+        "climate.bedroom",
+        "climate.downstairs"
+      ]
     },
     {
       "id": "weekend_morning_home",
       "name": "Weekend morning",
       "enabled": true,
-      "days": ["sat", "sun"],
+      "days": [
+        "sat",
+        "sun"
+      ],
       "time": "08:00",
       "profile": "home",
-      "entities": ["climate.bedroom"]
+      "entities": [
+        "climate.bedroom"
+      ]
     },
     {
       "id": "daily_sleep",
@@ -86,7 +64,104 @@
       "enabled": true,
       "time": "22:30",
       "profile": "sleep",
-      "entities": ["climate.bedroom", "climate.downstairs"]
+      "entities": [
+        "climate.bedroom",
+        "climate.downstairs"
+      ]
     }
-  ]
+  ],
+  "seasonal_profiles": {
+    "summer": {
+      "home": {
+        "climate.bedroom": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 68,
+          "target_temp_high": 74
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 66,
+          "target_temp_high": 75
+        }
+      },
+      "away": {
+        "climate.bedroom": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 62,
+          "target_temp_high": 80
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 60,
+          "target_temp_high": 82
+        }
+      },
+      "sleep": {
+        "climate.bedroom": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 64,
+          "target_temp_high": 76
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 65,
+          "target_temp_high": 78
+        }
+      },
+      "vacation": {
+        "climate.bedroom": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 58,
+          "target_temp_high": 82
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat_cool",
+          "target_temp_low": 58,
+          "target_temp_high": 82
+        }
+      }
+    },
+    "winter": {
+      "home": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 68
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat",
+          "temperature": 66
+        }
+      },
+      "away": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 62
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat",
+          "temperature": 60
+        }
+      },
+      "sleep": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 64
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat",
+          "temperature": 65
+        }
+      },
+      "vacation": {
+        "climate.bedroom": {
+          "hvac_mode": "heat",
+          "temperature": 58
+        },
+        "climate.downstairs": {
+          "hvac_mode": "heat",
+          "temperature": 58
+        }
+      }
+    }
+  }
 }

@@ -13,37 +13,50 @@ const DAY_LABELS = {
 };
 const FALLBACK_HVAC_MODES = ["off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"];
 const FALLBACK_FAN_MODES = ["auto", "on", "circulate", "quiet", "low", "medium", "high"];
-const SETTING_FIELDS = [
-  ["hvac_mode", "HVAC"],
-  ["temperature", "Temp"],
-  ["target_temp_low", "Low"],
-  ["target_temp_high", "High"],
-  ["preset_mode", "Preset"],
-  ["fan_mode", "Fan"],
-  ["humidity", "Humidity"],
-];
 const NUMBER_FIELDS = ["temperature", "target_temp_low", "target_temp_high", "humidity"];
 const TEMPERATURE_FIELDS = ["temperature", "target_temp_low", "target_temp_high"];
 
 class AirSchedulerPanel extends HTMLElement {
-  connectedCallback() {
+  constructor() {
+    super();
+    this._root = this.attachShadow({ mode: "open" });
     this._config = null;
-    this._saving = false;
     this._loading = false;
+    this._saving = false;
+    this._dirty = false;
+    this._savedConfig = null;
+    this._undoStack = [];
     this._error = "";
-    this._collapsedSections = new Set(["state_settings"]);
-    if (this._hass) {
-      this._loadConfig();
-    } else {
-      this._render();
+    this._tab = "schedule";
+    this._selectedEntity = null;
+    this._selectedSchedule = null;
+    this._root.addEventListener("click", (event) => this._handleClick(event));
+    this._root.addEventListener("input", (event) => this._handleInput(event));
+    this._root.addEventListener("change", (event) => this._handleChange(event));
+  }
+
+  connectedCallback() {
+    if (!this._clockTimer) {
+      this._clockTimer = setInterval(() => this._refreshLiveState(), 30000);
     }
+    if (this._hass && !this._config && !this._loading) this._loadConfig();
+    else this._render();
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._clockTimer);
+    this._clockTimer = null;
+  }
+
+  set narrow(value) {
+    this.toggleAttribute("narrow", Boolean(value));
   }
 
   set hass(hass) {
     this._hass = hass;
-    if (!this._config && !this._loading) {
-      this._loadConfig();
-    }
+    this.toggleAttribute("dark", Boolean(hass.themes?.darkMode));
+    if (!this._config && !this._loading && this.isConnected) this._loadConfig();
+    else if (this._config) this._refreshLiveState();
   }
 
   async _loadConfig() {
@@ -54,6 +67,10 @@ class AirSchedulerPanel extends HTMLElement {
     try {
       this._config = await this._hass.callWS({ type: "air_scheduler/config/get" });
       this._normalizeConfig();
+      this._rememberSaved();
+      this._undoStack = [];
+      this._dirty = false;
+      this._error = "";
       this._render();
     } catch (err) {
       this._error = err.message || String(err);
@@ -63,27 +80,181 @@ class AirSchedulerPanel extends HTMLElement {
     }
   }
 
-  async _saveConfig() {
-    this._syncFormToConfig();
+  async _saveConfig({ sync = true } = {}) {
+    if (this._saving || !this._config) return false;
+    if (sync) this._syncFormToConfig();
+    const invalid = this._validationError();
+    if (invalid) {
+      this._error = invalid;
+      this._render();
+      return false;
+    }
     this._saving = true;
     this._error = "";
     this._render();
     try {
-      this._config = await this._hass.callWS({
-        type: "air_scheduler/config/save",
-        config: this._config,
-      });
+      this._config = await this._hass.callWS({ type: "air_scheduler/config/save", config: this._config });
       this._normalizeConfig();
+      this._rememberSaved();
+      this._undoStack = [];
+      this._dirty = false;
+      return true;
     } catch (err) {
       this._error = err.message || String(err);
+      return false;
     } finally {
       this._saving = false;
       this._render();
     }
   }
 
+  async _setControl(key, value) {
+    if (this._saving) return;
+    if (key === "enabled" && value === false) return this._turnOff();
+    this._syncFormToConfig();
+    const previous = structuredClone(this._config);
+    this._config[key] = value;
+    if (key === "season") this._config.profiles = this._config.seasonal_profiles[value];
+    const saved = await this._saveConfig({ sync: false });
+    if (!saved) {
+      // A service error can occur after the backend has persisted the control.
+      // Read back its actual value, while keeping the user's unsaved edits.
+      this._saving = true;
+      this._render();
+      try {
+        const actual = await this._hass.callWS({ type: "air_scheduler/config/get" });
+        this._rememberSaved(actual);
+        previous.enabled = actual.enabled !== false;
+        previous.season = actual.season || "summer";
+        previous.vacation_mode = actual.vacation_mode === true;
+      } catch (_) { /* Keep the prior state if the connection is unavailable. */ }
+      this._saving = false;
+      this._config = previous;
+      this._normalizeConfig();
+      this._markDirty();
+      this._render();
+    }
+  }
+
+  _rememberSaved(config = this._config) {
+    const draft = this._config;
+    try {
+      this._config = structuredClone(config);
+      this._normalizeConfig();
+      this._savedConfig = structuredClone(this._config);
+    } finally {
+      this._config = draft;
+    }
+  }
+
+  async _turnOff() {
+    this._syncFormToConfig();
+    const draft = structuredClone(this._config);
+    this._saving = true;
+    this._error = "";
+    this._render();
+    try {
+      const actual = await this._hass.callWS({ type: "air_scheduler/disable" });
+      this._rememberSaved(actual);
+      draft.enabled = false;
+    } catch (err) {
+      this._error = err.message || String(err);
+      try {
+        const actual = await this._hass.callWS({ type: "air_scheduler/config/get" });
+        this._rememberSaved(actual);
+        draft.enabled = actual.enabled !== false;
+      } catch (_) { /* Leave the switch at its last known state. */ }
+    } finally {
+      this._config = draft;
+      this._saving = false;
+      this._markDirty();
+      this._render();
+    }
+  }
+
+  _revertChanges() {
+    if (!this._savedConfig || this._saving) return;
+    this._config = structuredClone(this._savedConfig);
+    this._normalizeConfig();
+    this._undoStack = [];
+    this._dirty = false;
+    this._error = "";
+    this._render();
+  }
+
+  _scheduleConflict(index) {
+    const schedules = this._config.schedules;
+    const seconds = (time) => {
+      if (this._timeToMinutes(time) === null) return null;
+      const [h, m, s = 0] = time.split(":").map(Number);
+      return h * 3600 + m * 60 + s;
+    };
+    for (let a = 0; a < schedules.length; a++) {
+      for (let b = a + 1; b < schedules.length; b++) {
+        if (index !== undefined && index !== a && index !== b) continue;
+        const first = schedules[a], second = schedules[b];
+        if (!first.enabled || !second.enabled || first.profile === second.profile) continue;
+        const at = seconds(first.time);
+        if (at === null || at !== seconds(second.time)) continue;
+        const entity = first.entities.find((id) => second.entities.includes(id));
+        const days = WEEK_VIEW_DAYS.filter((day) => first.days.includes(day) && second.days.includes(day));
+        if (entity && days.length) {
+          return { index: index ?? b, entity, message: `“${first.name}” and “${second.name}” use different profiles at ${this._formatMinutes(Math.floor(at / 60))} on ${days.map((day) => DAY_LABELS[day]).join(", ")} for ${this._friendlyName(entity)}. Change the time or repeat days, or disable one segment before saving.` };
+        }
+      }
+    }
+    return null;
+  }
+
+  _validationError() {
+    const invalidInput = this._root.querySelector("input:invalid");
+    if (invalidInput) return `Check ${invalidInput.closest("label")?.querySelector("span")?.textContent || "the highlighted field"}: ${invalidInput.validationMessage}`;
+    for (const schedule of this._config.schedules) {
+      if (this._timeToMinutes(schedule.time) === null) return "Choose a valid start time for every segment.";
+      if (!schedule.days.length) return "Choose at least one repeat day for every segment.";
+    }
+    const conflict = this._scheduleConflict();
+    if (conflict) {
+      this._conflictError = conflict.message;
+      this._tab = "schedule";
+      this._selectedEntity = conflict.entity;
+      this._selectedSchedule = this._config.schedules[conflict.index].id;
+      return conflict.message;
+    }
+    for (const season of ["summer", "winter"]) {
+      for (const profile of PROFILES) {
+        for (const [entityId, settings] of Object.entries(this._config.seasonal_profiles[season][profile])) {
+          if (NUMBER_FIELDS.some((key) => settings[key] !== undefined && !Number.isFinite(settings[key]))) {
+            return `Enter valid numbers for ${this._friendlyName(entityId)} ${profile} (${season}).`;
+          }
+          if (settings.hvac_mode === "heat_cool" && settings.target_temp_low > settings.target_temp_high) {
+            return `The low temperature must not exceed the high temperature for ${this._friendlyName(entityId)} ${profile} (${season}).`;
+          }
+        }
+      }
+    }
+    if (this._config.enabled && this._config.vacation_mode) {
+      const missing = this._config.entities.filter((id) => !Object.keys(this._config.profiles.vacation[id] || {}).length);
+      if (missing.length) {
+        this._tab = "profiles";
+        this._selectedEntity = missing[0];
+        return `Add Vacation settings for ${this._config.season}: ${missing.map((id) => this._friendlyName(id)).join(", ")}. Turn Vacation off first if you need to change seasons before configuring them.`;
+      }
+    }
+    return "";
+  }
+
   _normalizeConfig() {
     this._config = this._config || {};
+    this._config.enabled = this._config.enabled !== false;
+    this._config.season = ["summer", "winter"].includes(this._config.season) ? this._config.season : "summer";
+    const legacy = this._config.profiles || {};
+    this._config.seasonal_profiles = this._config.seasonal_profiles || {};
+    for (const season of ["summer", "winter"]) {
+      this._config.seasonal_profiles[season] ||= structuredClone(legacy);
+      for (const profile of PROFILES) this._config.seasonal_profiles[season][profile] ||= {};
+    }
+    this._config.profiles = this._config.seasonal_profiles[this._config.season];
     this._config.apply_on_start = this._config.apply_on_start !== false;
     this._config.vacation_mode = this._config.vacation_mode === true;
     this._config.entities = Array.isArray(this._config.entities)
@@ -94,11 +265,11 @@ class AirSchedulerPanel extends HTMLElement {
       ? this._config.schedules
       : [];
 
-    for (const profile of PROFILES) {
-      this._config.profiles[profile] = this._config.profiles[profile] || {};
-      for (const entityId of this._config.entities) {
-        this._config.profiles[profile][entityId] =
-          this._config.profiles[profile][entityId] || {};
+    for (const season of ["summer", "winter"]) {
+      for (const profile of PROFILES) {
+        for (const entityId of this._config.entities) {
+          this._config.seasonal_profiles[season][profile][entityId] ||= {};
+        }
       }
     }
 
@@ -160,20 +331,32 @@ class AirSchedulerPanel extends HTMLElement {
       return;
     }
     this._config.entities.push(entityId);
-    for (const profile of PROFILES) {
-      this._config.profiles[profile][entityId] = {};
+    for (const season of ["summer", "winter"]) {
+      for (const profile of PROFILES) this._config.seasonal_profiles[season][profile][entityId] = {};
     }
+    this._selectedEntity = entityId;
+    this._markDirty();
     this._render();
   }
 
   _removeEntity(entityId) {
+    this._pushUndo({
+      kind: "entity", label: "Thermostat removed", entityId,
+      index: this._config.entities.indexOf(entityId),
+      profiles: Object.fromEntries(["summer", "winter"].map((season) => [season,
+        Object.fromEntries(PROFILES.map((profile) => [profile, structuredClone(this._config.seasonal_profiles[season][profile][entityId] || {})]))
+      ])),
+      schedules: this._config.schedules.map((schedule, index) => ({ schedule: structuredClone(schedule), index }))
+        .filter(({ schedule }) => schedule.entities.includes(entityId)),
+    });
     this._config.entities = this._config.entities.filter((item) => item !== entityId);
-    for (const profile of PROFILES) {
-      delete this._config.profiles[profile][entityId];
+    for (const season of ["summer", "winter"]) {
+      for (const profile of PROFILES) delete this._config.seasonal_profiles[season][profile][entityId];
     }
     this._config.schedules = this._config.schedules.filter(
       (schedule) => !(schedule.entities || []).includes(entityId)
     );
+    this._markDirty();
     this._render();
   }
 
@@ -217,28 +400,13 @@ class AirSchedulerPanel extends HTMLElement {
     }
   }
 
-  _updateTemperatureAvailability(profile, entityId) {
-    const hvacMode = this._config.profiles[profile]?.[entityId]?.hvac_mode || "";
-    this.querySelectorAll(`[data-profile="${profile}"][data-entity="${entityId}"][data-setting]`)
-      .forEach((input) => {
-        const key = input.dataset.setting;
-        if (key === "hvac_mode") {
-          return;
-        }
-        const disabled = this._isSettingDisabled(key, hvacMode);
-        input.disabled = disabled;
-        if (disabled) {
-          input.value = "";
-        }
-      });
-  }
-
   _addSchedule(entityId) {
     if (!this._config.entities.includes(entityId)) {
       return;
     }
+    const id = this._scheduleId(`${this._friendlyName(entityId)} Segment`);
     this._config.schedules.push({
-      id: this._scheduleId(`${this._friendlyName(entityId)} Segment`),
+      id,
       name: "Segment",
       enabled: true,
       profile: "home",
@@ -246,11 +414,45 @@ class AirSchedulerPanel extends HTMLElement {
       days: [...DAYS],
       entities: [entityId],
     });
+    this._selectedSchedule = id;
+    this._markDirty();
     this._render();
   }
 
   _removeSchedule(index) {
+    this._pushUndo({ kind: "schedule", label: "Segment deleted", schedule: structuredClone(this._config.schedules[index]), index });
     this._config.schedules.splice(index, 1);
+    this._markDirty();
+    this._render();
+  }
+
+  _pushUndo(item) {
+    this._undoStack.push(item);
+    if (this._undoStack.length > 20) this._undoStack.shift();
+  }
+
+  _undoDelete() {
+    const item = this._undoStack.pop();
+    if (!item) return;
+    if (item.kind === "entity") {
+      const { entityId } = item;
+      if (!this._config.entities.includes(entityId)) this._config.entities.splice(item.index, 0, entityId);
+      for (const season of ["summer", "winter"]) {
+        for (const profile of PROFILES) {
+          const target = this._config.seasonal_profiles[season][profile];
+          target[entityId] = { ...item.profiles[season][profile], ...target[entityId] };
+        }
+      }
+      for (const { schedule, index } of item.schedules) {
+        if (!this._config.schedules.some((s) => s.id === schedule.id)) this._config.schedules.splice(index, 0, schedule);
+      }
+      this._selectedEntity = entityId;
+    } else if (this._config.entities.includes(item.schedule.entities[0])) {
+      if (!this._config.schedules.some((s) => s.id === item.schedule.id)) this._config.schedules.splice(item.index, 0, item.schedule);
+      this._selectedEntity = item.schedule.entities[0];
+      this._selectedSchedule = item.schedule.id;
+    }
+    this._markDirty();
     this._render();
   }
 
@@ -267,11 +469,13 @@ class AirSchedulerPanel extends HTMLElement {
     const schedule = this._config.schedules[index];
     const days = new Set(schedule.days || []);
     if (days.has(day)) {
+      if (days.size === 1) return;
       days.delete(day);
     } else {
       days.add(day);
     }
     schedule.days = DAYS.filter((item) => days.has(item));
+    this._markDirty();
     this._render();
   }
 
@@ -291,8 +495,11 @@ class AirSchedulerPanel extends HTMLElement {
   }
 
   _normalizeDays(days) {
-    const selected = new Set(Array.isArray(days) ? days : DAYS);
-    return DAYS.filter((day) => selected.has(day));
+    if (!Array.isArray(days) || !days.length) return [...DAYS];
+    const aliases = { monday: "mon", tuesday: "tue", tues: "tue", wednesday: "wed", thursday: "thu", thur: "thu", thurs: "thu", friday: "fri", saturday: "sat", sunday: "sun" };
+    const selected = new Set(days.map((day) => aliases[String(day).toLowerCase()] || String(day).toLowerCase()));
+    const normalized = DAYS.filter((day) => selected.has(day));
+    return normalized.length ? normalized : [...DAYS];
   }
 
   _scheduleEntriesForEntity(entityId) {
@@ -302,13 +509,13 @@ class AirSchedulerPanel extends HTMLElement {
   }
 
   _timeToMinutes(time) {
-    const match = /^(\d{1,2}):(\d{2})$/.exec(time || "");
+    const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(time || "");
     if (!match) {
       return null;
     }
     const hours = Number(match[1]);
     const minutes = Number(match[2]);
-    if (hours > 23 || minutes > 59) {
+    if (hours > 23 || minutes > 59 || Number(match[3] || 0) > 59) {
       return null;
     }
     return hours * 60 + minutes;
@@ -343,7 +550,7 @@ class AirSchedulerPanel extends HTMLElement {
       "°";
     const formatTemp = (value) => `${value}${unit}`;
     if (settings.target_temp_low !== undefined && settings.target_temp_high !== undefined) {
-      return `${formatTemp(settings.target_temp_low)}-${formatTemp(settings.target_temp_high)}`;
+      return `${settings.target_temp_low}–${formatTemp(settings.target_temp_high)}`;
     }
     if (settings.temperature !== undefined) {
       return formatTemp(settings.temperature);
@@ -449,55 +656,12 @@ class AirSchedulerPanel extends HTMLElement {
     return blocksByDay;
   }
 
-  async _applyProfile(profile) {
-    try {
-      await this._hass.callWS({
-        type: "air_scheduler/profile/apply",
-        profile,
-        entity_id: this._config.entities,
-      });
-    } catch (err) {
-      this._error = err.message || String(err);
-      this._render();
-    }
-  }
-
   async _setVacationMode(enabled) {
-    this._syncFormToConfig();
-    if (enabled) {
-      const unconfigured = this._config.entities.filter(
-        (entityId) => !Object.keys(this._config.profiles.vacation?.[entityId] || {}).length
-      );
-      if (unconfigured.length) {
-        const names = unconfigured.map((entityId) => this._friendlyName(entityId)).join(", ");
-        this._error = `Add at least one Vacation setting for every thermostat before turning vacation mode on. Missing: ${names}.`;
-        this._collapsedSections.delete("state_settings");
-        this._render();
-        return;
-      }
-    }
-    const previous = this._config.vacation_mode;
-    this._config.vacation_mode = enabled;
-    this._saving = true;
-    this._error = "";
-    this._render();
-    try {
-      this._config = await this._hass.callWS({
-        type: "air_scheduler/config/save",
-        config: this._config,
-      });
-      this._normalizeConfig();
-    } catch (err) {
-      this._config.vacation_mode = previous;
-      this._error = err.message || String(err);
-    } finally {
-      this._saving = false;
-      this._render();
-    }
+    await this._setControl("vacation_mode", enabled);
   }
 
   _syncFormToConfig() {
-    this.querySelectorAll("[data-profile][data-entity][data-setting]").forEach((input) => {
+    this._root.querySelectorAll("[data-profile][data-entity][data-setting]").forEach((input) => {
       if (input.disabled) {
         return;
       }
@@ -508,801 +672,556 @@ class AirSchedulerPanel extends HTMLElement {
         input.value
       );
     });
-    this.querySelectorAll("[data-schedule-field]").forEach((input) => {
+    this._root.querySelectorAll("[data-schedule-field]").forEach((input) => {
       const value = input.type === "checkbox" ? input.checked : input.value;
       this._setScheduleValue(Number(input.dataset.schedule), input.dataset.scheduleField, value);
     });
-    this._config.apply_on_start = Boolean(this.querySelector("#apply-on-start")?.checked);
+    const restart = this._root.querySelector("#apply-on-start");
+    if (restart) this._config.apply_on_start = restart.checked;
   }
 
-  _isCollapsed(section) {
-    return this._collapsedSections?.has(section);
+  _icon(name) {
+    return `<ha-icon icon="mdi:${name}" aria-hidden="true"></ha-icon>`;
   }
 
-  _toggleSection(section) {
-    if (this._collapsedSections.has(section)) {
-      this._collapsedSections.delete(section);
-    } else {
-      this._collapsedSections.add(section);
+  _markDirty() {
+    if (this._error === this._conflictError) this._error = "";
+    const sorted = (value) => Array.isArray(value) ? value.map(sorted) : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted(value[key])])) : value;
+    this._dirty = !this._savedConfig || JSON.stringify(sorted(this._config)) !== JSON.stringify(sorted(this._savedConfig)) || Boolean(this._root.querySelector("input:invalid"));
+    const status = this._root.querySelector("[data-save-status]");
+    if (status) status.textContent = this._dirty ? "Unsaved changes" : "All changes saved";
+    const save = this._root.querySelector("#save");
+    if (save) save.disabled = this._saving || !this._dirty;
+    const revert = this._root.querySelector("[data-action=revert]");
+    if (revert) revert.hidden = !this._dirty;
+  }
+
+  _selectValidItems() {
+    if (!this._config.entities.includes(this._selectedEntity)) {
+      this._selectedEntity = this._config.entities[0] || null;
     }
-    this._render();
+    const entries = this._scheduleEntriesForEntity(this._selectedEntity);
+    if (!entries.some(({ schedule }) => schedule.id === this._selectedSchedule)) {
+      this._selectedSchedule = entries[0]?.schedule.id || null;
+    }
   }
 
-  _entityPanelKey(kind, entityId) {
-    return `${kind}:${entityId}`;
+  _selectedEntry() {
+    return this._scheduleEntriesForEntity(this._selectedEntity)
+      .find(({ schedule }) => schedule.id === this._selectedSchedule);
   }
 
-  _isEntityPanelCollapsed(kind, entityId) {
-    return this._collapsedSections.has(this._entityPanelKey(kind, entityId));
+  _unit(entityId) {
+    return this._hass?.states?.[entityId]?.attributes?.temperature_unit ||
+      this._hass?.config?.unit_system?.temperature || "°";
   }
 
-  _toggleEntityPanel(kind, entityId) {
-    this._toggleSection(this._entityPanelKey(kind, entityId));
+  _liveTemperature(entityId) {
+    const state = this._hass?.states?.[entityId];
+    if (!state || ["unavailable", "unknown"].includes(state.state)) return "—";
+    const value = state.attributes.current_temperature;
+    return value == null ? "—" : `${value}°`;
+  }
+
+  _liveAction(entityId) {
+    const state = this._hass?.states?.[entityId];
+    if (!state || ["unavailable", "unknown"].includes(state.state)) return "Unavailable";
+    return this._profileLabel(String(state.attributes.hvac_action || state.state).replace(/_/g, " "));
+  }
+
+  _scheduledProfile(entityId) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: this._hass.config.time_zone,
+        weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+      }).formatToParts(new Date());
+      const part = (type) => parts.find((p) => p.type === type)?.value;
+      const day = WEEK_VIEW_DAYS.indexOf(part("weekday").toLowerCase());
+      const minute = Number(part("hour")) * 60 + Number(part("minute"));
+      return this._weekBlocksForEntity(entityId).get(WEEK_VIEW_DAYS[day])
+        ?.find((block) => block.startMinute <= minute && minute < block.endMinute)?.profile;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _refreshLiveState() {
+    if (!this._config) return;
+    this._root.querySelectorAll("[data-live-temperature]").forEach((node) => {
+      node.textContent = this._liveTemperature(node.dataset.liveTemperature);
+    });
+    this._root.querySelectorAll("[data-live-action]").forEach((node) => {
+      node.textContent = this._liveAction(node.dataset.liveAction);
+    });
+    this._root.querySelectorAll("[data-scheduled]").forEach((node) => {
+      node.textContent = this._scheduleStatus(node.dataset.scheduled);
+    });
+  }
+
+  _scheduleStatus(entityId) {
+    if (!this._config.enabled) return "Scheduler off";
+    if (this._config.vacation_mode) return "Vacation hold";
+    const profile = this._scheduledProfile(entityId);
+    return profile ? `Scheduled: ${this._profileLabel(profile)}` : "No active segments";
   }
 
   _render() {
-    if (!this._hass || !this._config) {
-      this.innerHTML = this._style() + `<main><p>Loading Air Scheduler...</p></main>`;
+    if (!this._config) {
+      this._root.innerHTML = `${this._style()}<header class="topbar">${this._menuButton()}<strong>Air Scheduler</strong></header><main><div class="notice" role="${this._error ? "alert" : "status"}">${this._escape(this._error || "Loading Air Scheduler…")}${this._error ? '<button data-action="reload">Retry</button>' : ""}</div></main>`;
       return;
     }
-
-    const availableEntities = this._climateEntities.filter(
-      (entityId) => !this._config.entities.includes(entityId)
-    );
-
-    this.innerHTML = `
-      ${this._style()}
+    this._selectValidItems();
+    const config = this._config;
+    const selected = this._selectedEntry();
+    const inlineConflict = this._tab === "schedule" && selected ? this._scheduleConflict(selected.index) : null;
+    const stateText = !config.enabled ? "Scheduler off · Thermostats unchanged" :
+      config.vacation_mode ? "Vacation hold active" : "Weekly scheduling";
+    this._root.innerHTML = `${this._style()}
+      <header class="topbar">
+        ${this._menuButton()}<strong>Air Scheduler</strong>
+        <div class="top-actions">
+          <button class="power-switch" role="switch" aria-checked="${config.enabled}" aria-label="Air Scheduler" data-action="power" ${this._saving ? "disabled" : ""}>
+            ${this._icon("power")}<span>${config.enabled ? "On" : "Off"}</span><span class="switch-track"><span></span></span>
+          </button>
+          <span class="save-status" data-save-status role="status" aria-live="polite">${this._saving ? "Saving…" : this._dirty ? "Unsaved changes" : "All changes saved"}</span>
+          <button class="quiet revert" data-action="revert" ${!this._dirty ? "hidden" : ""} ${this._saving ? "disabled" : ""}>Revert</button>
+          <button class="primary" id="save" data-action="save" ${this._saving || !this._dirty ? "disabled" : ""}>${this._icon("check")}${this._saving ? "Saving…" : "Save"}</button>
+        </div>
+      </header>
       <main>
-        <header>
-          <div>
-            <h1>Air Scheduler</h1>
-            <p>Profile settings and schedule times for your thermostats.</p>
-          </div>
-          <div class="header-actions">
-            <button
-              id="vacation-mode"
-              class="vacation-toggle ${this._config.vacation_mode ? "active" : ""}"
-              aria-pressed="${this._config.vacation_mode}"
-              ${this._saving || !this._config.entities.length ? "disabled" : ""}
-            >
-              ${this._config.vacation_mode ? "Turn off vacation mode" : "Turn on vacation mode"}
-            </button>
-            <label class="toggle">
-              <input type="checkbox" id="apply-on-start" ${this._config.apply_on_start ? "checked" : ""}>
-              Apply current schedule on restart
-            </label>
-            <button class="primary" id="save" ${this._saving ? "disabled" : ""}>
-              ${this._saving ? "Saving..." : "Save"}
-            </button>
-          </div>
-        </header>
-
-        ${this._error ? `<div class="error">${this._escape(this._error)}</div>` : ""}
-        ${this._config.vacation_mode ? `
-          <div class="vacation-banner" role="status">
-            <strong>Vacation mode is on.</strong>
-            Schedules are paused and every thermostat is holding its Vacation setting.
-          </div>
-        ` : ""}
-
-        <section>
-          <div class="section-head">
-            <h2>Schedule</h2>
-            <div class="inline-add">
-              <select id="entity-picker">
-                <option value="">Add thermostat...</option>
-                ${availableEntities.map((entityId) => `
-                  <option value="${entityId}">${this._escape(this._friendlyName(entityId))}</option>
-                `).join("")}
-              </select>
-              <button id="add-entity">Add</button>
-            </div>
-          </div>
-          <div class="section-body">
-            ${this._renderSchedules()}
-          </div>
-        </section>
-
-        <section data-section="state_settings" class="${this._isCollapsed("state_settings") ? "collapsed" : ""}">
-          <div class="section-head">
-            <button class="section-toggle" data-toggle-section="state_settings" aria-expanded="${!this._isCollapsed("state_settings")}">
-              <span>${this._isCollapsed("state_settings") ? "▸" : "▾"}</span>
-              <h2>State settings</h2>
-            </button>
-            <div class="profile-actions">
-              <small>Vacation settings are held until vacation mode is turned off.</small>
-              <button class="primary" id="save-states" ${this._saving ? "disabled" : ""}>
-                ${this._saving ? "Saving..." : "Apply all state settings"}
-              </button>
-            </div>
-          </div>
-          <div class="section-body">
-            ${this._renderProfileGrid()}
-          </div>
-        </section>
-
-      </main>
-    `;
-
-    this._bindEvents();
-  }
-
-  _renderProfileGrid() {
-    if (!this._config.entities.length) {
-      return `<p class="empty">Add thermostats before editing state settings.</p>`;
-    }
-
-    return `
-      <div class="profile-grid">
-        <div class="grid-head thermostat">Thermostat</div>
-        ${PROFILES.map((profile) => `<div class="grid-head">${profile}</div>`).join("")}
-        ${this._config.entities.map((entityId) => `
-          <div class="thermostat">
-            <strong>${this._escape(this._friendlyName(entityId))}</strong>
-            <small>${entityId}</small>
-          </div>
-          ${PROFILES.map((profile) => this._renderProfileCell(profile, entityId)).join("")}
-        `).join("")}
-      </div>
-    `;
-  }
-
-  _renderProfileCell(profile, entityId) {
-    const settings = this._config.profiles[profile]?.[entityId] || {};
-    const hvacMode = settings.hvac_mode || "";
-    return `
-      <div class="profile-cell">
-        ${SETTING_FIELDS.map(([key, label]) => `
-          <label>
-            <span>${label}</span>
-            ${key === "hvac_mode" ? `
-              <select
-                data-profile="${profile}"
-                data-entity="${entityId}"
-                data-setting="${key}"
-              >
-                <option value="" ${settings[key] ? "" : "selected"}>Do not change</option>
-                ${this._hvacModes(entityId).map((mode) => `
-                  <option value="${mode}" ${settings[key] === mode ? "selected" : ""}>${mode}</option>
-                `).join("")}
-              </select>
-            ` : key === "fan_mode" ? `
-              <div class="combo">
-                <input
-                  data-profile="${profile}"
-                  data-entity="${entityId}"
-                  data-setting="${key}"
-                  value="${settings[key] ?? ""}"
-                >
-                <select
-                  data-fan-select
-                  data-profile="${profile}"
-                  data-entity="${entityId}"
-                  aria-label="Common fan modes"
-                >
-                  <option value="">Modes</option>
-                  ${this._fanModes(entityId).map((mode) => `
-                    <option value="${mode}">${mode}</option>
-                  `).join("")}
-                </select>
+        ${this._error && this._error !== inlineConflict?.message ? `<div class="notice error" role="alert">${this._escape(this._error)}</div>` : ""}
+        <fieldset ${this._saving ? "disabled" : ""}>
+          <div class="heading">
+            <div><h1>Your climate, on schedule.</h1><div class="subtitle"><span class="status-dot ${config.enabled ? "" : "paused"}"></span>${stateText} · ${config.entities.length} thermostat${config.entities.length === 1 ? "" : "s"}</div></div>
+            <div class="mode-controls">
+              <div class="season-switch" role="group" aria-label="Active season">
+                ${["summer", "winter"].map((season) => `<button data-season="${season}" aria-pressed="${config.season === season}">${this._icon(season === "summer" ? "white-balance-sunny" : "snowflake")}${this._profileLabel(season)}</button>`).join("")}
               </div>
-            ` : `
-              <input
-                type="${NUMBER_FIELDS.includes(key) ? "number" : "text"}"
-                ${TEMPERATURE_FIELDS.includes(key) ? "step=\"1\"" : ""}
-                ${key === "humidity" ? "min=\"0\" max=\"100\" step=\"1\"" : ""}
-                data-profile="${profile}"
-                data-entity="${entityId}"
-                data-setting="${key}"
-                value="${this._isSettingDisabled(key, hvacMode) ? "" : settings[key] ?? ""}"
-                ${this._isSettingDisabled(key, hvacMode) ? "disabled" : ""}
-              >
-            `}
-          </label>
-        `).join("")}
-      </div>
-    `;
+              <button data-action="vacation" class="${config.vacation_mode ? "vacation-selected" : ""}" aria-pressed="${config.vacation_mode}" ${!config.entities.length ? "disabled" : ""}>${this._icon("airplane")}Vacation</button>
+            </div>
+          </div>
+          ${!config.enabled ? `<div class="notice"><div><strong>Air Scheduler is off</strong>Scheduled changes and manual profile actions are stopped. Thermostats keep their current settings.${config.vacation_mode ? " Vacation hold will resume when you turn Air Scheduler on." : ""}</div></div>` : config.vacation_mode ? `<div class="notice vacation-notice"><div><strong>Vacation mode is on</strong>Every thermostat holds its ${config.season} Vacation settings. Scheduled changes are paused.</div><button data-action="vacation">Resume schedule</button></div>` : ""}
+          <nav class="tabs" aria-label="Working area">
+            ${[["schedule", "calendar-month", "Schedule"], ["profiles", "tune", "State settings"], ["manage", "cog-outline", "Thermostats"]].map(([tab, icon, label]) => `<button data-tab="${tab}" aria-pressed="${this._tab === tab}">${this._icon(icon)}${label}</button>`).join("")}
+          </nav>
+          ${this._tab === "manage" ? this._renderManage() : config.entities.length ? `
+            ${this._renderRooms()}
+            ${this._tab === "profiles" ? this._renderProfileGrid() : this._renderSchedules()}
+          ` : `<section class="panel empty"><h2>Start with a thermostat</h2><p>Add a climate entity, then build your weekly schedule.</p>${this._entityPicker()}</section>`}
+          <footer><label class="check"><input type="checkbox" id="apply-on-start" ${config.apply_on_start ? "checked" : ""}>Apply current schedule on HA restart</label><span>One weekly schedule · ${this._profileLabel(config.season)} profile settings</span></footer>
+        </fieldset>
+        ${this._undoStack.length ? `<div class="edit-feedback" role="status"><span>${this._escape(this._undoStack.at(-1).label)}</span><button class="quiet" data-action="undo" ${this._saving ? "disabled" : ""}>Undo</button></div>` : ""}
+      </main>`;
+  }
+
+  _menuButton() {
+    return `<button class="menu-button quiet" data-action="menu" aria-label="Open Home Assistant sidebar">${this._icon("menu")}</button>`;
+  }
+
+  _renderRooms() {
+    return `<div class="room-cards" aria-label="Thermostats">${this._config.entities.map((id) => {
+      const scheduled = this._scheduleStatus(id);
+      return `<button class="room-card" data-room="${this._escape(id)}" aria-pressed="${id === this._selectedEntity}"><span class="room-head"><strong>${this._escape(this._friendlyName(id))}</strong>${this._icon("thermostat")}</span><span class="room-temperature"><span data-live-temperature="${this._escape(id)}">${this._liveTemperature(id)}</span><small>${this._escape(this._unit(id).replace("°", ""))}</small></span><span class="room-foot"><span data-live-action="${this._escape(id)}">${this._escape(this._liveAction(id))}</span> · <span data-scheduled="${this._escape(id)}">${scheduled}</span></span></button>`;
+    }).join("")}</div><label class="mobile-room field"><span>Thermostat</span><select data-room-picker>${this._config.entities.map((id) => `<option value="${this._escape(id)}" ${id === this._selectedEntity ? "selected" : ""}>${this._escape(this._friendlyName(id))}</option>`).join("")}</select></label>`;
   }
 
   _renderSchedules() {
-    if (!this._config.entities.length) {
-      return `<p class="empty">Add at least one climate entity to build a schedule.</p>`;
-    }
-
-    return `
-      <div class="thermostat-schedules">
-        ${this._config.entities.map((entityId) => {
-          const schedules = this._scheduleEntriesForEntity(entityId);
-          const calendarCollapsed = this._isEntityPanelCollapsed("calendar", entityId);
-          const segmentsCollapsed = this._isEntityPanelCollapsed("segments", entityId);
-          return `
-            <article class="thermostat-schedule">
-              <div class="thermostat-schedule-head">
-                <div class="thermostat-title">
-                  <strong>${this._escape(this._friendlyName(entityId))}</strong>
-                  <small>${entityId}</small>
-                </div>
-                <div class="thermostat-actions">
-                  ${schedules.length ? `
-                    <button data-toggle-entity-panel="calendar" data-panel-entity="${entityId}">
-                      ${calendarCollapsed ? "Show calendar" : "Hide calendar"}
-                    </button>
-                    <button data-toggle-entity-panel="segments" data-panel-entity="${entityId}">
-                      ${segmentsCollapsed ? "Show segments" : "Hide segments"}
-                    </button>
-                  ` : ""}
-                  <button data-add-schedule="${entityId}">Add segment</button>
-                  <button class="danger" data-remove-entity="${entityId}" title="Remove thermostat">Remove</button>
-                </div>
-              </div>
-              ${schedules.length ? `
-                ${calendarCollapsed ? "" : this._renderWeekView(entityId)}
-                <div class="schedule-list ${segmentsCollapsed ? "collapsed-panel" : ""}">
-                  ${schedules.map(({ schedule, index }) => this._renderScheduleRow(schedule, index)).join("")}
-                </div>
-              ` : `<p class="empty schedule-empty">No segments yet.</p>`}
-            </article>
-          `;
-        }).join("")}
-      </div>
-    `;
+    const entries = this._scheduleEntriesForEntity(this._selectedEntity);
+    return `<div class="workspace"><section class="panel schedule-panel">
+      <div class="panel-head"><div><h2>Weekly schedule</h2><small>${this._escape(this._friendlyName(this._selectedEntity))} · Repeats every week</small></div><button class="quiet" data-action="add-segment">${this._icon("plus")}<span>Segment</span></button></div>
+      ${entries.length ? `<div class="legend">${SCHEDULE_PROFILES.map((p) => `<span><i class="swatch profile-${p}"></i>${this._profileLabel(p)}</span>`).join("")}</div>${this._renderWeekView(this._selectedEntity)}<div class="agenda">${this._renderSegmentList(entries)}</div><p class="calendar-caption">Select a block to edit its repeating segment. Temperatures use ${this._config.season} settings.</p>` : '<div class="empty"><p>No segments yet. Add a segment to get started.</p></div>'}
+      ${entries.length && !entries.some(({ schedule }) => schedule.enabled) ? '<div class="empty">All segments are disabled. The scheduler will leave this thermostat unchanged.</div>' : ""}
+    </section>${this._renderInspector()}</div>`;
   }
 
   _renderWeekView(entityId) {
-    const blocksByDay = this._weekBlocksForEntity(entityId);
-    return `
-      <div class="week-view" aria-label="${this._escape(this._friendlyName(entityId))} weekly schedule">
-        <div class="week-header">
-          <div class="week-time-head"></div>
-          ${WEEK_VIEW_DAYS.map((day) => `
-            <div class="week-day-head">
-              <strong>${DAY_LABELS[day]}</strong>
-            </div>
-          `).join("")}
-        </div>
-        <div class="week-body">
-          <div class="time-rail">
-            ${Array.from({ length: 24 }, (_, hour) => `
-              <span style="top: ${(hour / 24) * 100}%">${this._hourLabel(hour)}</span>
-            `).join("")}
-          </div>
-          ${WEEK_VIEW_DAYS.map((day) => `
-            <div class="week-day-column">
-              ${blocksByDay.get(day).map((block) => `
-                <button
-                  class="week-block profile-${block.profile}"
-                  data-focus-schedule="${block.index}"
-                  style="top: ${block.top}%; height: ${block.height}%;"
-                  title="${this._escape(`${DAY_LABELS[day]} ${this._formatMinutes(block.startMinute)}-${this._formatMinutes(block.endMinute)}: ${this._profileLabel(block.profile)} ${block.temperature}`)}"
-                >
-                  <span class="week-block-head">
-                    <strong>${this._profileLabel(block.profile)}</strong>
-                    <span>${this._escape(block.temperature)}</span>
-                  </span>
-                  <small>${this._formatMinutes(block.startMinute)}-${this._formatMinutes(block.endMinute)}</small>
-                </button>
-              `).join("")}
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    `;
+    const blocks = this._weekBlocksForEntity(entityId);
+    return `<div class="week-view" aria-label="${this._escape(this._friendlyName(entityId))} weekly schedule"><div class="week-header"><div></div>${WEEK_VIEW_DAYS.map((day) => `<div>${DAY_LABELS[day]}</div>`).join("")}</div><div class="week-body"><div class="time-rail">${[0, 6, 12, 18, 24].map((h) => `<span style="top:${h / 24 * 100}%">${h === 24 ? "12 AM" : this._hourLabel(h)}</span>`).join("")}</div>${WEEK_VIEW_DAYS.map((day) => `<div class="week-column">${blocks.get(day).map((b) => {
+      const schedule = this._config.schedules[b.index];
+      const description = `${DAY_LABELS[day]} ${this._formatMinutes(b.startMinute)} to ${this._formatMinutes(b.endMinute)}: ${this._profileLabel(b.profile)} ${b.temperature}. Edit ${schedule.name}`;
+      return `<button class="week-block profile-${b.profile} ${schedule.id === this._selectedSchedule ? "selected-block" : ""}" data-select-schedule="${b.index}" style="top:${b.top}%;height:calc(${b.height}% - 2px)" aria-label="${this._escape(description)}" title="${this._escape(description)}"><strong>${this._profileLabel(b.profile)}</strong>${b.height >= 13 ? `<small>${this._escape(b.temperature)}</small>` : ""}</button>`;
+    }).join("")}</div>`).join("")}</div></div>`;
   }
 
-  _renderScheduleRow(schedule, index) {
-    return `
-      <div class="schedule-row" data-schedule-row="${index}">
-        <div class="schedule-main">
-          <label class="name-field">
-            <span>Name</span>
-            <input data-schedule="${index}" data-schedule-field="name" value="${this._escape(schedule.name || "")}">
-          </label>
-          <label>
-            <span>State</span>
-            <select data-schedule="${index}" data-schedule-field="profile">
-              ${SCHEDULE_PROFILES.map((profile) => `
-                <option value="${profile}" ${schedule.profile === profile ? "selected" : ""}>${profile}</option>
-              `).join("")}
-            </select>
-          </label>
-          <label>
-            <span>Time</span>
-            <input type="time" data-schedule="${index}" data-schedule-field="time" value="${schedule.time || "06:30"}">
-          </label>
-          <label class="enabled">
-            <span>Enabled</span>
-            <input type="checkbox" data-schedule="${index}" data-schedule-field="enabled" ${schedule.enabled !== false ? "checked" : ""}>
-          </label>
-          <button class="danger" data-remove-schedule="${index}">Remove</button>
-        </div>
-        <div class="chip-row">
-          ${WEEK_VIEW_DAYS.map((day) => `
-            <button class="${(schedule.days || []).includes(day) ? "selected" : ""}" data-schedule-day="${index}:${day}">
-              ${day}
-            </button>
-          `).join("")}
-        </div>
-      </div>
-    `;
+  _renderSegmentList(entries) {
+    return `<div class="segment-list">${[...entries].sort((a, b) => a.schedule.time.localeCompare(b.schedule.time)).map(({ schedule: s, index }) => `<button class="segment-row" data-select-schedule="${index}" aria-pressed="${s.id === this._selectedSchedule}"><span class="segment-time">${this._formatMinutes(this._timeToMinutes(s.time) ?? 0)}</span><span><strong>${this._escape(s.name)}</strong><small>${s.days.length === 7 ? "Every day" : WEEK_VIEW_DAYS.filter((d) => s.days.includes(d)).map((d) => DAY_LABELS[d]).join(", ")}${s.enabled ? "" : " · Disabled"}</small></span><span class="pill profile-${s.profile}">${this._profileLabel(s.profile)}</span></button>`).join("")}</div>`;
   }
 
-  _bindEvents() {
-    this.querySelector("#save")?.addEventListener("click", () => this._saveConfig());
-    this.querySelector("#save-states")?.addEventListener("click", () => this._saveConfig());
-    this.querySelector("#vacation-mode")?.addEventListener("click", () => {
-      this._setVacationMode(!this._config.vacation_mode);
-    });
-    this.querySelectorAll("[data-toggle-section]").forEach((button) => {
-      button.addEventListener("click", () => this._toggleSection(button.dataset.toggleSection));
-    });
-    this.querySelectorAll("[data-toggle-entity-panel]").forEach((button) => {
-      button.addEventListener("click", () => {
-        this._toggleEntityPanel(button.dataset.toggleEntityPanel, button.dataset.panelEntity);
-      });
-    });
-    this.querySelector("#apply-on-start")?.addEventListener("change", (event) => {
-      this._config.apply_on_start = event.target.checked;
-    });
-    this.querySelector("#add-entity")?.addEventListener("click", () => {
-      this._addEntity(this.querySelector("#entity-picker")?.value);
-    });
+  _renderInspector() {
+    const entry = this._selectedEntry();
+    if (!entry) return `<aside class="panel inspector empty"><h2>No segment selected</h2><p>Add a segment to set its time, profile and repeat days.</p></aside>`;
+    const { schedule: s, index } = entry;
+    const conflict = this._scheduleConflict(index);
+    return `<aside class="panel inspector" aria-label="Segment editor"><div class="eyebrow">Edit segment</div><h2 data-editor-heading>${this._escape(s.name)}</h2>
+      <label class="field"><span>Name</span><input data-schedule="${index}" data-schedule-field="name" value="${this._escape(s.name)}"></label>
+      <label class="field"><span>Starts at</span><input type="time" step="${s.time.split(":").length === 3 ? 1 : 60}" data-schedule="${index}" data-schedule-field="time" value="${this._escape(s.time)}" required></label>
+      <label class="field"><span>Profile</span><select data-schedule="${index}" data-schedule-field="profile">${SCHEDULE_PROFILES.map((p) => `<option value="${p}" ${s.profile === p ? "selected" : ""}>${this._profileLabel(p)}</option>`).join("")}</select></label>
+      <small class="edit-warning" data-conflict-warning role="${this._error && this._error === conflict?.message ? "alert" : "status"}" ${conflict ? "" : "hidden"}>${this._escape(conflict?.message || "")}</small>
+      <span class="field-caption">Repeat on</span><div class="days">${WEEK_VIEW_DAYS.map((d) => `<button data-schedule-day="${index}:${d}" aria-pressed="${s.days.includes(d)}" aria-label="${DAY_LABELS[d]}" ${s.days.length === 1 && s.days.includes(d) ? "disabled" : ""}>${DAY_LABELS[d].slice(0, 1)}</button>`).join("")}</div>
+      <div class="profile-summary"><strong>${this._escape(this._temperatureSummary(this._selectedEntity, s.profile))}</strong><small>${this._profileLabel(s.profile)} settings · ${this._profileLabel(this._config.season)}</small></div>
+      <label class="check"><input type="checkbox" data-schedule="${index}" data-schedule-field="enabled" ${s.enabled ? "checked" : ""}>Segment enabled</label>
+      <div class="inspector-actions"><button class="quiet danger" data-action="delete-segment">${this._icon("trash-can-outline")}Delete</button><button data-action="duplicate-segment">${this._icon("content-copy")}Duplicate</button></div>
+      <small class="editor-help">Edits update the preview. Save to activate them.</small>
+    </aside>`;
+  }
 
-    this.querySelectorAll("[data-remove-entity]").forEach((button) => {
-      button.addEventListener("click", () => this._removeEntity(button.dataset.removeEntity));
-    });
-    this.querySelectorAll("[data-add-schedule]").forEach((button) => {
-      button.addEventListener("click", () => this._addSchedule(button.dataset.addSchedule));
-    });
-    this.querySelectorAll("[data-remove-schedule]").forEach((button) => {
-      button.addEventListener("click", () => this._removeSchedule(Number(button.dataset.removeSchedule)));
-    });
-    this.querySelectorAll("[data-profile][data-entity][data-setting]").forEach((input) => {
-      const update = () => {
-        this._setProfileValue(input.dataset.profile, input.dataset.entity, input.dataset.setting, input.value);
-        if (input.dataset.setting === "hvac_mode") {
-          this._updateTemperatureAvailability(input.dataset.profile, input.dataset.entity);
+  _renderProfileGrid() {
+    return `<div class="profile-intro"><h2>${this._escape(this._friendlyName(this._selectedEntity))} · ${this._profileLabel(this._config.season)} settings</h2><small>Season changes use these settings with the same weekly schedule. Changing seasons saves immediately and applies while Air Scheduler is on.</small></div><div class="profile-grid">${PROFILES.map((profile) => this._renderProfileCell(profile, this._selectedEntity)).join("")}</div>`;
+  }
+
+  _settingField(profile, entityId, key, label) {
+    const settings = this._config.profiles[profile][entityId];
+    const attrs = `data-profile="${profile}" data-entity="${this._escape(entityId)}" data-setting="${key}"`;
+    let control;
+    if (key === "hvac_mode") {
+      const modes = [...new Set([...this._hvacModes(entityId), ...(settings[key] ? [settings[key]] : [])])];
+      control = `<select ${attrs}><option value="">Do not change</option>${modes.map((mode) => `<option value="${this._escape(mode)}" ${settings[key] === mode ? "selected" : ""}>${this._escape(this._profileLabel(mode.replace(/_/g, " ")))}</option>`).join("")}</select>`;
+    } else {
+      const numeric = NUMBER_FIELDS.includes(key);
+      const climate = this._hass.states[entityId]?.attributes || {};
+      const limits = TEMPERATURE_FIELDS.includes(key) ? `step="${climate.target_temp_step || "any"}" ${climate.min_temp != null ? `min="${Number(climate.min_temp)}"` : ""} ${climate.max_temp != null ? `max="${Number(climate.max_temp)}"` : ""}` : key === "humidity" ? 'min="0" max="100" step="1"' : "";
+      control = `<input ${attrs} type="${numeric ? "number" : "text"}" value="${this._escape(settings[key] ?? "")}" ${limits} ${key === "fan_mode" ? `list="fan-${profile}"` : ""}>${key === "fan_mode" ? `<datalist id="fan-${profile}">${this._fanModes(entityId).map((mode) => `<option value="${this._escape(mode)}"></option>`).join("")}</datalist>` : ""}`;
+    }
+    return `<label class="field"><span>${label}</span>${control}</label>`;
+  }
+
+  _renderProfileCell(profile, entityId) {
+    const settings = this._config.profiles[profile][entityId];
+    const mode = settings.hvac_mode || "";
+    const unit = this._escape(this._unit(entityId));
+    const temperatures = TEMPERATURE_FIELDS.filter((key) => !this._isSettingDisabled(key, mode));
+    return `<section class="panel profile-card"><div class="profile-head"><h2>${this._icon({ home: "home-outline", away: "exit-run", sleep: "weather-night", vacation: "airplane" }[profile])}${this._profileLabel(profile)}</h2><span class="pill profile-${profile === "vacation" ? "away" : profile}">${this._escape(this._temperatureSummary(entityId, profile))}</span></div>
+      ${this._settingField(profile, entityId, "hvac_mode", "HVAC mode")}
+      ${temperatures.length ? `<div class="temperature-fields">${temperatures.map((key) => this._settingField(profile, entityId, key, `${{ temperature: "Target", target_temp_low: "Heat to", target_temp_high: "Cool to" }[key]} · ${unit}`)).join("")}</div>` : '<div class="profile-summary"><small>No temperature target for this mode</small></div>'}
+      ${this._settingField(profile, entityId, "fan_mode", "Fan mode")}
+      <details><summary>Advanced settings</summary>${this._settingField(profile, entityId, "preset_mode", "Preset mode")}${this._settingField(profile, entityId, "humidity", "Humidity · %")}</details>
+      <small class="profile-note">${profile === "vacation" ? "Held until Vacation mode is turned off" : "Applied by scheduled segments"}</small>
+    </section>`;
+  }
+
+  _entityPicker() {
+    const available = this._climateEntities.filter((id) => !this._config.entities.includes(id));
+    return `<div class="entity-add"><label class="field"><span>Add thermostat</span><select id="entity-picker" ${available.length ? "" : "disabled"}><option value="">${available.length ? "Choose a climate entity…" : "No additional climate entities"}</option>${available.map((id) => `<option value="${this._escape(id)}">${this._escape(this._friendlyName(id))}</option>`).join("")}</select></label><button data-action="add-entity" ${available.length ? "" : "disabled"}>${this._icon("plus")}Add</button></div>`;
+  }
+
+  _renderManage() {
+    return `<section class="panel manage-panel"><div class="panel-head"><div><h2>Managed thermostats</h2><small>Removing a thermostat removes its segments and both seasons’ settings.</small></div></div><div class="manage-body">${this._entityPicker()}${this._config.entities.map((id) => `<div class="managed-row"><div><strong>${this._escape(this._friendlyName(id))}</strong><small>${this._escape(id)}</small></div><button class="danger" data-remove-entity="${this._escape(id)}">Remove</button></div>`).join("")}</div></section><div class="settings-note"><p>Turning off saves only the power state and keeps your draft. Turning on, season and Vacation changes save all edits immediately.</p><p>Summer and Winter each keep their own Home, Away, Sleep and Vacation settings. Turning Air Scheduler off leaves thermostats unchanged.</p></div>`;
+  }
+
+  _handleClick(event) {
+    const button = event.target.closest("button");
+    if (!button || button.disabled) return;
+    if (button.dataset.action === "menu") {
+      this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true }));
+      return;
+    }
+    if (this._saving) return;
+    const data = button.dataset;
+    if (data.action === "reload") { this._loadConfig(); return; }
+    if (!this._config) return;
+    this._syncFormToConfig();
+    if (data.season) {
+      if (data.season !== this._config.season) this._setControl("season", data.season);
+    } else if (data.tab) {
+      this._tab = data.tab;
+      this._render();
+    } else if (data.room) {
+      this._selectedEntity = data.room;
+      this._selectedSchedule = null;
+      this._render();
+    } else if (data.selectSchedule !== undefined) {
+      this._selectedSchedule = this._config.schedules[Number(data.selectSchedule)].id;
+      this._render();
+      if (window.matchMedia("(max-width: 760px)").matches || this.hasAttribute("narrow")) {
+        this._root.querySelector(".inspector")?.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+      }
+    } else if (data.scheduleDay) {
+      const [index, day] = data.scheduleDay.split(":");
+      this._toggleScheduleDay(Number(index), day);
+    } else if (data.removeEntity) {
+      this._removeEntity(data.removeEntity);
+    } else {
+      switch (data.action) {
+        case "revert": this._revertChanges(); break;
+        case "undo": this._undoDelete(); break;
+        case "save": this._saveConfig(); break;
+        case "power": this._setControl("enabled", !this._config.enabled); break;
+        case "vacation": this._setVacationMode(!this._config.vacation_mode); break;
+        case "add-entity": this._addEntity(this._root.querySelector("#entity-picker")?.value); break;
+        case "add-segment": this._addSchedule(this._selectedEntity); break;
+        case "delete-segment": {
+          const entry = this._selectedEntry();
+          if (entry) this._removeSchedule(entry.index);
+          break;
         }
-      };
-      input.addEventListener("input", update);
-      input.addEventListener("change", update);
-    });
-    this.querySelectorAll("[data-fan-select]").forEach((select) => {
-      select.addEventListener("change", () => {
-        if (!select.value) {
-          return;
+        case "duplicate-segment": {
+          const entry = this._selectedEntry();
+          if (!entry) break;
+          const copy = structuredClone(entry.schedule);
+          copy.id = this._scheduleId(copy.name);
+          copy.name += " copy";
+          this._config.schedules.push(copy);
+          this._selectedSchedule = copy.id;
+          this._markDirty();
+          this._render();
+          break;
         }
-        const input = select.parentElement?.querySelector("[data-setting='fan_mode']");
-        if (input) {
-          input.value = select.value;
-          this._setProfileValue(select.dataset.profile, select.dataset.entity, "fan_mode", select.value);
-        }
-      });
-    });
-    this.querySelectorAll("[data-schedule-field]").forEach((input) => {
-      input.addEventListener("change", () => {
-        const value = input.type === "checkbox" ? input.checked : input.value;
-        this._setScheduleValue(Number(input.dataset.schedule), input.dataset.scheduleField, value);
-      });
-    });
-    this.querySelectorAll("[data-schedule-day]").forEach((button) => {
-      button.addEventListener("click", () => {
-        const [index, day] = button.dataset.scheduleDay.split(":");
-        this._toggleScheduleDay(Number(index), day);
-      });
-    });
-    this.querySelectorAll("[data-focus-schedule]").forEach((button) => {
-      button.addEventListener("click", () => {
-        const row = this.querySelector(`[data-schedule-row="${button.dataset.focusSchedule}"]`);
-        row?.scrollIntoView({ block: "center", behavior: "smooth" });
-        row?.querySelector("[data-schedule-field='name']")?.focus();
-      });
-    });
+      }
+    }
+  }
+
+  _handleInput(event) {
+    const input = event.target;
+    if (this._saving || !this._config) return;
+    if (input.dataset.setting) {
+      this._setProfileValue(input.dataset.profile, input.dataset.entity, input.dataset.setting, input.value);
+      this._markDirty();
+    } else if (input.dataset.scheduleField) {
+      this._setScheduleValue(Number(input.dataset.schedule), input.dataset.scheduleField, input.type === "checkbox" ? input.checked : input.value);
+      this._markDirty();
+      const heading = this._root.querySelector("[data-editor-heading]");
+      if (heading && input.dataset.scheduleField === "name") heading.textContent = input.value;
+      const agenda = this._root.querySelector(".agenda");
+      if (agenda) agenda.innerHTML = this._renderSegmentList(this._scheduleEntriesForEntity(this._selectedEntity));
+    } else if (input.id === "apply-on-start") {
+      this._config.apply_on_start = input.checked;
+      this._markDirty();
+    }
+  }
+
+  _handleChange(event) {
+    const input = event.target;
+    if (this._saving || !this._config) return;
+    this._handleInput(event);
+    const warning = this._root.querySelector("[data-conflict-warning]");
+    if (warning) {
+      const conflict = this._scheduleConflict(this._selectedEntry()?.index);
+      warning.textContent = conflict?.message || "";
+      warning.hidden = !conflict;
+    }
+    if (input.matches("[data-room-picker]")) {
+      this._selectedEntity = input.value;
+      this._selectedSchedule = null;
+      this._render();
+    } else if (input.dataset.setting === "hvac_mode") {
+      this._render();
+    } else if (input.dataset.setting || input.dataset.scheduleField) {
+      // Update dependent previews without replacing the focused form control.
+      if (this._tab === "schedule") {
+        const calendar = this._root.querySelector(".week-view");
+        if (calendar) calendar.outerHTML = this._renderWeekView(this._selectedEntity);
+        const agenda = this._root.querySelector(".agenda");
+        if (agenda) agenda.innerHTML = this._renderSegmentList(this._scheduleEntriesForEntity(this._selectedEntity));
+        const summary = this._root.querySelector(".profile-summary strong");
+        const caption = this._root.querySelector(".profile-summary small");
+        const s = this._selectedEntry()?.schedule;
+        if (summary && s) summary.textContent = this._temperatureSummary(this._selectedEntity, s.profile);
+        if (caption && s) caption.textContent = `${this._profileLabel(s.profile)} settings · ${this._profileLabel(this._config.season)}`;
+      } else if (input.dataset.profile) {
+        const summary = input.closest(".profile-card")?.querySelector(".pill");
+        if (summary) summary.textContent = this._temperatureSummary(this._selectedEntity, input.dataset.profile);
+      }
+    }
   }
 
   _escape(value) {
-    return String(value)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+    return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
-
   _style() {
-    return `
-      <style>
-        :host {
-          display: block;
-          color: var(--primary-text-color);
-          background: var(--primary-background-color);
-          min-height: 100vh;
-        }
-        main {
-          max-width: 1440px;
-          margin: 0 auto;
-          padding: 24px;
-        }
-        header, .section-head, .schedule-main, .entity-pill, .chip-row, .header-actions, .profile-actions, .inline-add, .thermostat-schedule-head, .thermostat-actions {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-        }
-        header {
-          justify-content: space-between;
-          margin-bottom: 24px;
-        }
-        h1, h2, p {
-          margin: 0;
-        }
-        h1 {
-          font-size: 28px;
-          font-weight: 600;
-        }
-        h2 {
-          font-size: 18px;
-          font-weight: 600;
-        }
-        header p, small, .empty {
-          color: var(--secondary-text-color);
-        }
-        section {
-          border-top: 1px solid var(--divider-color);
-          padding: 20px 0;
-        }
-        .section-head {
-          justify-content: space-between;
-          margin-bottom: 14px;
-        }
-        .section-toggle {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          border: 0;
-          background: transparent;
-          padding: 0;
-        }
-        .section-toggle span {
-          width: 18px;
-          color: var(--secondary-text-color);
-        }
-        section.collapsed .section-body {
-          display: none;
-        }
-        section.collapsed .inline-add,
-        section.collapsed .profile-actions {
-          display: none;
-        }
-        section.collapsed .section-head {
-          margin-bottom: 0;
-        }
-        button, select, input {
-          font: inherit;
-          color: var(--primary-text-color);
-        }
-        button, select, input {
-          border: 1px solid var(--divider-color);
-          background: var(--card-background-color);
-          border-radius: 6px;
-          padding: 8px 10px;
-        }
-        input:disabled {
-          background: var(--disabled-color, rgba(128, 128, 128, 0.16));
-          color: var(--disabled-text-color, var(--secondary-text-color));
-          opacity: 1;
-        }
-        button {
-          cursor: pointer;
-        }
-        button.primary {
-          background: var(--primary-color);
-          color: var(--text-primary-color);
-          border-color: var(--primary-color);
-        }
-        button.danger {
-          color: var(--error-color);
-        }
-        button.selected {
-          background: var(--primary-color);
-          color: var(--text-primary-color);
-          border-color: var(--primary-color);
-        }
-        button.vacation-toggle {
-          border-color: var(--warning-color, #f0a020);
-          color: var(--warning-color, #f0a020);
-          font-weight: 600;
-        }
-        button.vacation-toggle.active {
-          background: var(--warning-color, #f0a020);
-          color: var(--text-primary-color, #fff);
-        }
-        .toggle {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          white-space: nowrap;
-        }
-        .error {
-          color: var(--error-color);
-          border: 1px solid var(--error-color);
-          border-radius: 6px;
-          padding: 10px;
-          margin-bottom: 16px;
-        }
-        .vacation-banner {
-          color: var(--primary-text-color);
-          background: color-mix(in srgb, var(--warning-color, #f0a020) 16%, transparent);
-          border: 1px solid var(--warning-color, #f0a020);
-          border-radius: 6px;
-          padding: 12px;
-          margin-bottom: 16px;
-        }
-        .entity-list {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 10px;
-        }
-        .entity-pill {
-          border: 1px solid var(--divider-color);
-          border-radius: 6px;
-          padding: 8px 10px;
-          background: var(--card-background-color);
-        }
-        .entity-pill small {
-          margin-left: 4px;
-        }
-        .entity-pill button {
-          padding: 2px 8px;
-        }
-        .profile-grid {
-          display: grid;
-          grid-template-columns: minmax(180px, 1fr) repeat(4, minmax(240px, 2fr));
-          gap: 1px;
-          background: var(--divider-color);
-          border: 1px solid var(--divider-color);
-          overflow-x: auto;
-        }
-        .grid-head, .thermostat, .profile-cell {
-          background: var(--card-background-color);
-          padding: 12px;
-        }
-        .grid-head {
-          font-weight: 600;
-          text-transform: capitalize;
-        }
-        .thermostat {
-          display: flex;
-          flex-direction: column;
-          gap: 4px;
-        }
-        .profile-cell {
-          display: grid;
-          grid-template-columns: repeat(2, minmax(88px, 1fr));
-          gap: 8px;
-        }
-        .combo {
-          display: grid;
-          grid-template-columns: minmax(0, 1fr) auto;
-          gap: 6px;
-        }
-        .combo select {
-          max-width: 92px;
-        }
-        label {
-          display: flex;
-          flex-direction: column;
-          gap: 4px;
-        }
-        label span {
-          color: var(--secondary-text-color);
-          font-size: 12px;
-        }
-        .thermostat-schedules {
-          display: flex;
-          flex-direction: column;
-          gap: 16px;
-        }
-        .thermostat-schedule {
-          border: 1px solid var(--divider-color);
-          border-radius: 6px;
-          background: var(--card-background-color);
-          padding: 14px;
-        }
-        .thermostat-schedule-head {
-          justify-content: space-between;
-          margin-bottom: 12px;
-        }
-        .thermostat-title {
-          display: flex;
-          flex-direction: column;
-          gap: 3px;
-          min-width: 0;
-        }
-        .thermostat-title small {
-          word-break: break-word;
-        }
-        .thermostat-actions {
-          flex-wrap: wrap;
-          justify-content: flex-end;
-        }
-        .week-view {
-          border: 1px solid var(--divider-color);
-          border-radius: 6px;
-          margin-bottom: 14px;
-          overflow-x: auto;
-          background: var(--card-background-color);
-        }
-        .week-header,
-        .week-body {
-          display: grid;
-          grid-template-columns: 54px repeat(7, minmax(118px, 1fr));
-          min-width: 900px;
-        }
-        .week-header {
-          border-bottom: 1px solid var(--divider-color);
-        }
-        .week-time-head,
-        .week-day-head {
-          min-height: 42px;
-          padding: 8px;
-          box-sizing: border-box;
-        }
-        .week-day-head {
-          border-left: 1px solid var(--divider-color);
-        }
-        .week-day-head strong {
-          font-size: 13px;
-        }
-        .week-body {
-          --week-height: 720px;
-          height: var(--week-height);
-          background:
-            repeating-linear-gradient(
-              to bottom,
-              transparent 0,
-              transparent 29px,
-              var(--divider-color) 30px
-            );
-        }
-        .time-rail,
-        .week-day-column {
-          position: relative;
-          min-height: var(--week-height);
-        }
-        .time-rail {
-          background: var(--primary-background-color);
-        }
-        .time-rail span {
-          position: absolute;
-          right: 8px;
-          transform: translateY(-50%);
-          color: var(--secondary-text-color);
-          font-size: 11px;
-          line-height: 1;
-          white-space: nowrap;
-        }
-        .time-rail span:first-child {
-          transform: translateY(0);
-        }
-        .week-day-column {
-          border-left: 1px solid var(--divider-color);
-        }
-        .week-block {
-          position: absolute;
-          left: 6px;
-          right: 6px;
-          min-height: 22px;
-          border-radius: 5px;
-          border: 1px solid transparent;
-          border-left-width: 4px;
-          padding: 6px 7px;
-          box-sizing: border-box;
-          overflow: hidden;
-          text-align: left;
-          display: flex;
-          flex-direction: column;
-          gap: 2px;
-          align-items: stretch;
-          cursor: pointer;
-        }
-        .week-block strong,
-        .week-block span,
-        .week-block small {
-          display: block;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-        }
-        .week-block .week-block-head {
-          display: flex;
-          align-items: baseline;
-          gap: 6px;
-          min-width: 0;
-        }
-        .week-block .week-block-head strong,
-        .week-block .week-block-head span {
-          min-width: 0;
-        }
-        .week-block .week-block-head span {
-          color: var(--secondary-text-color);
-          font-size: 11px;
-          line-height: 1.1;
-        }
-        .week-block strong {
-          font-size: 12px;
-          line-height: 1.1;
-        }
-        .week-block span,
-        .week-block small {
-          font-size: 11px;
-          line-height: 1.2;
-        }
-        .week-block.profile-home {
-          background: rgba(47, 158, 68, 0.16);
-          border-color: rgba(47, 158, 68, 0.72);
-        }
-        .week-block.profile-away {
-          background: rgba(230, 126, 34, 0.16);
-          border-color: rgba(230, 126, 34, 0.72);
-        }
-        .week-block.profile-sleep {
-          background: rgba(52, 152, 219, 0.17);
-          border-color: rgba(52, 152, 219, 0.72);
-        }
-        .schedule-list {
-          display: flex;
-          flex-direction: column;
-          gap: 12px;
-        }
-        .collapsed-panel {
-          display: none;
-        }
-        .schedule-row {
-          border: 1px solid var(--divider-color);
-          border-radius: 6px;
-          background: var(--card-background-color);
-          padding: 12px;
-        }
-        .schedule-main {
-          flex-wrap: wrap;
-          align-items: end;
-        }
-        .schedule-main label {
-          min-width: 140px;
-        }
-        .schedule-main .name-field {
-          flex: 0 0 132px;
-          min-width: 112px;
-        }
-        .schedule-main .name-field input {
-          width: 100%;
-          box-sizing: border-box;
-        }
-        .schedule-empty {
-          padding: 4px 0;
-        }
-        .chip-row {
-          flex-wrap: wrap;
-          margin-top: 10px;
-        }
-        .chip-row button {
-          padding: 6px 9px;
-        }
-        @media (max-width: 900px) {
-          main {
-            padding: 16px;
-          }
-          header, .section-head, .thermostat-schedule-head {
-            align-items: stretch;
-            flex-direction: column;
-          }
-          .thermostat-actions {
-            justify-content: flex-start;
-          }
-          .profile-grid {
-            grid-template-columns: 160px repeat(4, 220px);
-          }
-        }
-      </style>
-    `;
+    return `<style>
+      :host {
+        --as-bg:var(--primary-background-color,#f4f6f8); --as-surface:var(--card-background-color,#fff);
+        --as-text:var(--primary-text-color,#202e3c); --as-muted:var(--secondary-text-color,#637385);
+        --as-line:var(--divider-color,#e1e7ed); --as-accent:var(--air-scheduler-accent-color,#087e8b);
+        --as-accent-bg:color-mix(in srgb,var(--as-accent) 12%,var(--as-surface));
+        --as-soft:color-mix(in srgb,var(--as-text) 3%,var(--as-surface)); --as-on:#fff;
+        --as-home:color-mix(in srgb,#42a886 19%,var(--as-surface));
+        --as-away:color-mix(in srgb,#dba74b 23%,var(--as-surface));
+        --as-sleep:color-mix(in srgb,#9580cb 21%,var(--as-surface));
+        display:block; width:100%; min-width:0; height:100%; overflow:auto;
+        color:var(--as-text); background:var(--as-bg); font:14px/1.45 var(--paper-font-body1_-_font-family,Roboto,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);
+        container:air-panel / inline-size; box-sizing:border-box;
+      }
+      :host([dark]) {--as-accent:var(--air-scheduler-accent-color,#69d3dc);--as-on:#102b30;}
+      * {box-sizing:border-box;}
+      [hidden] {display:none !important;}
+      button,input,select {font:inherit;color:inherit;}
+      button {display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:8px 12px;border:1px solid var(--as-line);border-radius:7px;background:var(--as-surface);cursor:pointer;line-height:1.3;}
+      button:hover:not(:disabled) {background:var(--as-soft);}
+      button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible {outline:2px solid var(--as-accent);outline-offset:3px;}
+      button:disabled {opacity:.5;cursor:default;}
+      button.primary {background:var(--as-accent);border-color:var(--as-accent);color:var(--as-on);}
+      button.quiet {background:transparent;border-color:transparent;}
+      button.danger {color:var(--error-color,#c43b38);}
+      ha-icon {display:inline-flex;align-items:center;justify-content:center;--mdc-icon-size:18px;width:18px;height:18px;flex-shrink:0;}
+      h1,h2,p {margin:0;}
+      h1 {font-size:27px;line-height:1.2;letter-spacing:-.7px;font-weight:600;}
+      h2 {font-size:16px;line-height:1.4;letter-spacing:-.2px;font-weight:600;}
+      small {font-size:12px;color:var(--as-muted);}
+      .topbar {position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;min-height:66px;padding:12px 24px;background:var(--as-surface);border-bottom:1px solid var(--as-line);}
+      .topbar>strong {font-size:18px;font-weight:600;letter-spacing:-.3px;white-space:nowrap;}
+      .top-actions {display:flex;align-items:center;gap:14px;margin-left:auto;}
+      .save-status {font-size:12px;color:var(--as-muted);}
+      .revert {font-size:12px;padding:8px;}
+      .edit-warning {display:block;color:var(--error-color,#c43b38);margin-bottom:14px;}
+      .edit-feedback {position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:10;display:flex;align-items:center;gap:20px;max-width:calc(100% - 24px);padding:8px 14px;border:1px solid var(--as-line);border-radius:8px;background:var(--as-surface);box-shadow:0 4px 20px #0002;font-size:13px;}
+      .edit-feedback button {color:var(--as-accent);}
+      .menu-button {padding:8px;}
+      .power-switch {padding:5px 9px;border:0;background:transparent;gap:7px;}
+      .switch-track {display:flex;align-items:center;width:32px;height:19px;background:var(--as-muted);border-radius:20px;padding:3px;}
+      .switch-track>span {width:13px;height:13px;border-radius:50%;background:var(--as-surface);}
+      .power-switch[aria-checked=true] .switch-track {background:var(--as-accent);justify-content:flex-end;}
+      main {max-width:1540px;margin:0 auto;padding:26px;}
+      fieldset {border:0;padding:0;margin:0;min-width:0;}
+      .heading {display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:24px;}
+      .subtitle {display:flex;align-items:center;gap:6px;margin-top:8px;color:var(--as-muted);font-size:12px;}
+      .status-dot {display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--as-accent);flex-shrink:0;}
+      .status-dot.paused {background:var(--as-muted);}
+      .mode-controls {display:flex;gap:10px;flex-wrap:wrap;}
+      .season-switch {display:flex;border:1px solid var(--as-line);border-radius:8px;padding:3px;gap:3px;background:var(--as-surface);}
+      .season-switch button {border:0;background:transparent;min-height:32px;padding:6px 10px;color:var(--as-muted);}
+      .season-switch button[aria-pressed=true] {color:var(--as-accent);background:var(--as-accent-bg);}
+      .vacation-selected {background:var(--as-away);}
+      .tabs {display:flex;gap:24px;border-bottom:1px solid var(--as-line);margin-bottom:22px;}
+      .tabs button {background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 0;color:var(--as-muted);}
+      .tabs button[aria-pressed=true] {color:var(--as-accent);border-bottom-color:var(--as-accent);}
+      .room-cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;margin-bottom:22px;}
+      button.room-card {display:block;text-align:left;padding:15px 16px;min-width:0;}
+      .room-card[aria-pressed=true] {border-color:var(--as-accent);box-shadow:inset 0 0 0 1px var(--as-accent);}
+      .room-head {display:flex;justify-content:space-between;gap:10px;margin-bottom:6px;}
+      .room-head strong {font-weight:500;overflow-wrap:anywhere;}
+      .room-head ha-icon {color:var(--as-muted);}
+      .room-temperature {font-size:25px;letter-spacing:-.5px;font-variant-numeric:tabular-nums;}
+      .room-temperature small {font-size:12px;letter-spacing:0;margin-left:2px;}
+      .room-foot {display:block;margin-top:6px;font-size:12px;color:var(--as-muted);}
+      .mobile-room.field {display:none;}
+      .workspace {display:grid;grid-template-columns:minmax(0,1fr) 260px;align-items:start;gap:18px;}
+      .panel {min-width:0;background:var(--as-surface);border:1px solid var(--as-line);border-radius:10px;}
+      .panel-head {display:flex;align-items:center;justify-content:space-between;gap:14px;padding:17px 18px;border-bottom:1px solid var(--as-line);}
+      .panel-head small {display:block;margin-top:3px;}
+      .legend {display:flex;gap:14px;font-size:11px;color:var(--as-muted);padding:14px 18px 0;}
+      .legend>span {display:inline-flex;align-items:center;gap:6px;}
+      .swatch {width:9px;height:9px;border-radius:3px;}
+      .profile-home {background:var(--as-home);}
+      .profile-away {background:var(--as-away);}
+      .profile-sleep {background:var(--as-sleep);}
+      .week-view {padding:16px 14px 22px 6px;}
+      .week-header,.week-body {display:grid;grid-template-columns:42px repeat(7,minmax(0,1fr));gap:3px;}
+      .week-header {min-height:34px;align-items:center;text-align:center;font-size:12px;color:var(--as-muted);}
+      .week-body {height:408px;}
+      .time-rail,.week-column {position:relative;min-width:0;}
+      .time-rail span {position:absolute;right:6px;transform:translateY(-50%);white-space:nowrap;font-size:11px;color:var(--as-muted);}
+      .week-column {background:repeating-linear-gradient(to bottom,var(--as-line) 0,var(--as-line) 1px,transparent 1px,transparent 25%);}
+      button.week-block {position:absolute;left:0;right:0;min-height:0;width:100%;padding:5px 5px;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:3px;border:0;border-radius:4px;text-align:left;overflow:hidden;font-size:12px;}
+      button.week-block.profile-home {background:var(--as-home);}
+      button.week-block.profile-away {background:var(--as-away);}
+      button.week-block.profile-sleep {background:var(--as-sleep);}
+      .week-block strong {font-weight:500;}
+      .week-block small {font-size:11px;color:inherit;overflow-wrap:anywhere;}
+      button.selected-block {box-shadow:inset 0 0 0 2px var(--as-accent);}
+      .calendar-caption {padding:0 18px 16px;font-size:12px;color:var(--as-muted);}
+      .agenda {display:none;}
+      .inspector {position:sticky;top:85px;padding:18px;scroll-margin-top:85px;}
+      .eyebrow {font-size:11px;color:var(--as-muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:6px;}
+      .inspector h2 {font-size:18px;margin-bottom:20px;overflow-wrap:anywhere;}
+      .field {display:block;margin-bottom:15px;}
+      .field>span,.field-caption {display:block;font-size:12px;color:var(--as-muted);margin-bottom:6px;}
+      input:not([type=checkbox]),select {min-width:0;width:100%;min-height:38px;border:1px solid var(--as-line);border-radius:6px;background:var(--as-soft);padding:8px 10px;}
+      input:invalid {border-color:var(--error-color,#c43b38);}
+      input[type=checkbox] {accent-color:var(--as-accent);width:16px;height:16px;flex-shrink:0;}
+      .check {display:flex;align-items:center;gap:7px;min-height:34px;font-size:12px;}
+      .days {display:flex;gap:4px;margin-bottom:16px;}
+      .days button {flex:1;min-width:0;padding:4px 0;min-height:32px;font-size:11px;border-radius:4px;}
+      .days button[aria-pressed=true] {color:var(--as-accent);background:var(--as-accent-bg);border-color:transparent;opacity:1;}
+      .profile-summary {background:var(--as-soft);padding:13px;border-radius:7px;margin-bottom:14px;}
+      .profile-summary strong {display:block;font-size:20px;font-weight:500;margin-bottom:3px;overflow-wrap:anywhere;}
+      .profile-summary small {display:block;}
+      .inspector-actions {display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:12px;padding-top:12px;border-top:1px solid var(--as-line);}
+      .inspector-actions button {font-size:12px;padding:7px;}
+      .editor-help {display:block;margin-top:13px;}
+      .segment-list {padding:0 16px;}
+      .segment-row {display:grid;grid-template-columns:65px minmax(0,1fr) auto;gap:10px;text-align:left;align-items:center;width:100%;padding:15px 0;border:0;border-bottom:1px solid var(--as-line);border-radius:0;background:transparent;}
+      .segment-row:last-child {border-bottom:0;}
+      .segment-row[aria-pressed=true] strong {color:var(--as-accent);}
+      .segment-row strong {font-weight:500;display:block;overflow-wrap:anywhere;}
+      .segment-row small {display:block;font-size:11px;margin-top:3px;}
+      .segment-time {font-size:12px;}
+      .pill {display:inline-flex;align-items:center;padding:4px 8px;border-radius:5px;font-size:11px;white-space:nowrap;}
+      .profile-intro {margin:0 0 18px;}
+      .profile-intro small {display:block;margin-top:5px;}
+      .profile-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;}
+      .profile-card {padding:20px;}
+      .profile-head {display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:19px;flex-wrap:wrap;}
+      .profile-head h2 {display:flex;align-items:center;gap:7px;}
+      .temperature-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr));gap:10px;}
+      details {margin-bottom:15px;}
+      summary {cursor:pointer;color:var(--as-muted);font-size:12px;padding:8px 0;}
+      details[open] summary {margin-bottom:8px;}
+      .profile-note {display:block;}
+      footer {display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:20px;font-size:12px;color:var(--as-muted);}
+      .notice {display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 16px;margin-bottom:18px;border-radius:8px;background:var(--as-soft);border:1px solid var(--as-line);font-size:13px;}
+      .notice strong {display:block;margin-bottom:3px;}
+      .vacation-notice {background:var(--as-away);border-color:transparent;}
+      .error {color:var(--error-color,#c43b38);border-color:var(--error-color,#c43b38);background:var(--as-surface);}
+      .empty {padding:28px 20px;color:var(--as-muted);}
+      .empty h2 {color:var(--as-text);margin-bottom:8px;}
+      .empty p {margin:0 0 14px;}
+      .entity-add {display:flex;align-items:flex-end;gap:10px;max-width:580px;margin-bottom:18px;}
+      .entity-add .field {flex:1;min-width:0;margin:0;}
+      .manage-body {padding:20px;}
+      .managed-row {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-top:1px solid var(--as-line);}
+      .managed-row>div {min-width:0;overflow-wrap:anywhere;}
+      .managed-row small {display:block;margin-top:4px;}
+      .settings-note {margin-top:18px;color:var(--as-muted);font-size:12px;}
+      .settings-note p {margin-bottom:7px;}
+      @container air-panel (max-width:1000px) {
+        .workspace {grid-template-columns:minmax(0,1fr) 235px;gap:14px;}
+        button.week-block {font-size:11px;padding:5px 3px;}
+        .week-block small {display:none;}
+        main {padding:22px;}
+      }
+      @container air-panel (max-width:760px) {
+        .topbar {padding:10px 14px;gap:7px;}
+        .topbar>strong {font-size:16px;}
+        .top-actions {gap:8px;}
+        .save-status {display:none;}
+        .power-switch ha-icon {display:none;}
+        main {padding:20px 14px;}
+        h1 {font-size:24px;}
+        .heading {gap:16px;margin-bottom:20px;}
+        .mode-controls {width:100%;justify-content:space-between;gap:8px;}
+        .tabs {gap:18px;}
+        .tabs button {font-size:13px;gap:5px;}
+        .room-cards {display:none;}
+        .mobile-room.field {display:block;margin-bottom:18px;}
+        .workspace {grid-template-columns:minmax(0,1fr);gap:16px;}
+        .week-view,.legend,.calendar-caption {display:none;}
+        .agenda {display:block;}
+        .inspector {position:static;}
+        .profile-grid {grid-template-columns:1fr;}
+        .notice {align-items:flex-start;flex-direction:column;}
+        .days button {min-height:40px;font-size:12px;}
+        input:not([type=checkbox]),select {font-size:16px;min-height:42px;}
+      }
+      :host([narrow]) .room-cards,:host([narrow]) .week-view,:host([narrow]) .legend,:host([narrow]) .calendar-caption {display:none;}
+      :host([narrow]) .mobile-room.field,:host([narrow]) .agenda {display:block;}
+      :host([narrow]) .workspace {grid-template-columns:minmax(0,1fr);}
+      :host([narrow]) .inspector {position:static;}
+      @container air-panel (max-width:380px) {
+        .topbar {padding:9px 8px;gap:4px;}
+        .topbar>strong {font-size:14px;}
+        .top-actions {gap:3px;}
+        .power-switch {padding:5px;gap:4px;}
+        .power-switch>span:first-of-type {display:none;}
+        .topbar #save {padding:8px;}
+        .topbar #save ha-icon {display:none;}
+        .tabs {gap:12px;}
+        .tabs ha-icon {display:none;}
+        .segment-row {grid-template-columns:57px minmax(0,1fr) auto;gap:7px;}
+      }
+      @media(pointer:coarse) {button,.days button {min-height:44px;}button.week-block {min-height:0;}.check {min-height:44px;}}
+      @media(prefers-reduced-motion:no-preference) {.switch-track {transition:background .15s;}}
+    </style>`;
   }
 }
 
