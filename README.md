@@ -18,7 +18,7 @@ Home Assistant 2026.3 or newer displays the included Air Scheduler logo in the i
 
 The Timeline interface has three working areas:
 
-- **Schedule**: select a thermostat to see its weekly timeline and edit a segment beside it. On mobile, the timeline becomes a segment list with the editor below. Add, duplicate, disable or remove segments, then **Save** to activate edits.
+- **Schedule**: choose a thermostat on the left and select a block on the horizontal **Timeline** to edit it below. **Week** shows vertical day columns. Disabled segments appear below either view so you can edit or re-enable them. Phones open in Timeline and use a thermostat dropdown. Add, duplicate, disable or remove segments, then **Save** to activate edits.
 - **State settings**: edit Home, Away, Sleep and Vacation settings for the selected thermostat and season. HVAC and fan suggestions come from the entity. Preset mode and humidity are under Advanced settings.
 - **Thermostats**: add or remove managed `climate.*` entities. Removing a thermostat removes its schedule segments and both seasons’ settings when saved.
 
@@ -48,7 +48,7 @@ The header switch is the persistent master control for Air Scheduler. **Off stop
 
 Turning Air Scheduler back on immediately applies the selected season’s current scheduled profile, even if Apply current schedule on HA restart is unchecked. If Vacation mode is enabled, it restores the selected season’s Vacation hold instead. You can edit configuration while off.
 
-Turning Off saves only the power state and keeps unfinished edits in the panel. Turning On, season changes and Vacation controls save pending edits immediately. Ordinary schedule and state-setting edits use the Save button.
+While off, the workspace below the notice is dimmed and remains editable. Turning Off saves only the power state and keeps unfinished edits in the panel. Turning On, season changes and Vacation controls save pending edits immediately. Ordinary schedule and state-setting edits use the Save button.
 
 ## Vacation Mode
 
@@ -174,6 +174,8 @@ entity_id:
 ```
 
 ## Upgrade Notes
+
+Version 0.5.1 moves thermostats to the left of the horizontal Timeline, retains the vertical Week view, and dims the editable workspace while the scheduler is off. Restart Home Assistant and refresh the browser after updating.
 
 Version 0.5.0 adds the responsive Timeline panel, separate Summer/Winter profiles with one shared schedule, and a persistent master on/off switch. Existing profiles are copied to both seasons; existing schedules and Vacation mode are retained. Restart Home Assistant and refresh the browser after updating.
 

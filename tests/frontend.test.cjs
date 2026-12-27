@@ -9,6 +9,7 @@ const context = {
   HTMLElement: class {
     attachShadow() { return { addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] }; }
     toggleAttribute() {}
+    hasAttribute() { return false; }
   },
   customElements: { define(_name, constructor) { Panel = constructor; } },
   structuredClone, Intl, Date, Number, Set, Map, Object, String, Array, Boolean,
@@ -34,6 +35,51 @@ function panel() {
   return p;
 }
 (async () => {
+  const ui = panel();
+  delete ui._render; // Exercise the real markup against the simulated config.
+  ui.clientWidth = 980;
+  ui._config.schedules.push({ ...ui._config.schedules[0], id: "night", profile: "sleep", time: "22:00" });
+  ui._render();
+  const markup = () => ui._root.innerHTML.split('</style>').pop();
+  const click = dataset => ui._handleClick({ target: { closest: () => ({ dataset }) } });
+  assert.match(markup(), /class="room-cards".*class="room-card"/);
+  assert.match(markup(), /data-view="timeline" aria-pressed="true"/);
+  assert.equal(markup().match(/class="lane"/g).length, 7);
+  assert.match(markup(), /left:27[.]08/); // 06:30 Monday
+  assert.match(markup(), /data-select-schedule="0"/);
+  click({ view: 'week' });
+  assert.equal(markup().match(/class="week-column"/g).length, 7);
+  assert.doesNotMatch(markup(), /agenda|repeats every week/i);
+  assert.equal(markup().match(/data-view=/g).length, 2);
+  assert.equal(ui._dirty, false);
+  await ui._turnOff();
+  assert.match(markup(), /Air Scheduler is off[\s\S]*class="working-area paused"/);
+  assert.doesNotMatch(markup(), /<fieldset disabled/);
+  click({ tab: 'profiles' });
+  assert.equal(markup().match(/class="panel profile-card"/g).length, 4);
+  click({ tab: 'manage' });
+  assert.match(markup(), /data-remove-entity/);
+  await ui._setControl('enabled', true);
+  assert.doesNotMatch(markup(), /working-area paused/);
+  const phone = panel();
+  phone.clientWidth = 320;
+  delete phone._render;
+  phone._render();
+  assert.match(phone._root.innerHTML, /data-view="timeline" aria-pressed="true"/);
+  assert.doesNotMatch(phone._root.innerHTML, /agenda|repeats every week/i);
+  click({ tab: 'schedule' });
+  click({ view: 'timeline' });
+  assert.match(markup(), /class="week-view timeline"/);
+  ui._config.schedules[1].enabled = false;
+  for (const view of ['timeline', 'week']) {
+    click({ view });
+    assert.match(markup(), /class="disabled-segments"[^]*data-select-schedule="1"/);
+  }
+  click({ selectSchedule: '1' });
+  assert.equal(ui._selectedSchedule, 'night');
+  assert.match(markup(), /data-schedule="1" data-schedule-field="enabled"/);
+  console.log('PASS: Timeline, Week, disabled segments, mobile default and editable Off state');
+
   const p = panel();
   assert.equal(p._config.enabled, true);
   assert.equal(p._config.season, 'summer');

@@ -28,6 +28,7 @@ class AirSchedulerPanel extends HTMLElement {
     this._undoStack = [];
     this._error = "";
     this._tab = "schedule";
+    this._scheduleView = "timeline";
     this._selectedEntity = null;
     this._selectedSchedule = null;
     this._root.addEventListener("click", (event) => this._handleClick(event));
@@ -792,7 +793,7 @@ class AirSchedulerPanel extends HTMLElement {
         ${this._error && this._error !== inlineConflict?.message ? `<div class="notice error" role="alert">${this._escape(this._error)}</div>` : ""}
         <fieldset ${this._saving ? "disabled" : ""}>
           <div class="heading">
-            <div><h1>Your climate, on schedule.</h1><div class="subtitle"><span class="status-dot ${config.enabled ? "" : "paused"}"></span>${stateText} · ${config.entities.length} thermostat${config.entities.length === 1 ? "" : "s"}</div></div>
+            <div><div class="subtitle"><span class="status-dot ${config.enabled ? "" : "paused"}"></span>${stateText} · ${config.entities.length} thermostat${config.entities.length === 1 ? "" : "s"}</div></div>
             <div class="mode-controls">
               <div class="season-switch" role="group" aria-label="Active season">
                 ${["summer", "winter"].map((season) => `<button data-season="${season}" aria-pressed="${config.season === season}">${this._icon(season === "summer" ? "white-balance-sunny" : "snowflake")}${this._profileLabel(season)}</button>`).join("")}
@@ -800,15 +801,19 @@ class AirSchedulerPanel extends HTMLElement {
               <button data-action="vacation" class="${config.vacation_mode ? "vacation-selected" : ""}" aria-pressed="${config.vacation_mode}" ${!config.entities.length ? "disabled" : ""}>${this._icon("airplane")}Vacation</button>
             </div>
           </div>
-          ${!config.enabled ? `<div class="notice"><div><strong>Air Scheduler is off</strong>Scheduled changes and manual profile actions are stopped. Thermostats keep their current settings.${config.vacation_mode ? " Vacation hold will resume when you turn Air Scheduler on." : ""}</div></div>` : config.vacation_mode ? `<div class="notice vacation-notice"><div><strong>Vacation mode is on</strong>Every thermostat holds its ${config.season} Vacation settings. Scheduled changes are paused.</div><button data-action="vacation">Resume schedule</button></div>` : ""}
+          ${!config.enabled ? `<div class="notice off-notice" role="status">${this._icon("power")}<div><strong>Air Scheduler is off</strong>Scheduled changes and manual profile actions are stopped. Thermostats keep their current settings.${config.vacation_mode ? " Vacation hold will resume when you turn Air Scheduler on." : ""}</div></div>` : config.vacation_mode ? `<div class="notice vacation-notice"><div><strong>Vacation mode is on</strong>Every thermostat holds its ${config.season} Vacation settings. Scheduled changes are paused.</div><button data-action="vacation">Resume schedule</button></div>` : ""}
+          <div class="working-area${config.enabled ? "" : " paused"}">
           <nav class="tabs" aria-label="Working area">
             ${[["schedule", "calendar-month", "Schedule"], ["profiles", "tune", "State settings"], ["manage", "cog-outline", "Thermostats"]].map(([tab, icon, label]) => `<button data-tab="${tab}" aria-pressed="${this._tab === tab}">${this._icon(icon)}${label}</button>`).join("")}
           </nav>
           ${this._tab === "manage" ? this._renderManage() : config.entities.length ? `
-            ${this._renderRooms()}
-            ${this._tab === "profiles" ? this._renderProfileGrid() : this._renderSchedules()}
+            <div class="room-layout">
+              ${this._renderRooms()}
+              <div class="room-content">${this._tab === "profiles" ? this._renderProfileGrid() : this._renderSchedules()}</div>
+            </div>
           ` : `<section class="panel empty"><h2>Start with a thermostat</h2><p>Add a climate entity, then build your weekly schedule.</p>${this._entityPicker()}</section>`}
           <footer><label class="check"><input type="checkbox" id="apply-on-start" ${config.apply_on_start ? "checked" : ""}>Apply current schedule on HA restart</label><span>One weekly schedule · ${this._profileLabel(config.season)} profile settings</span></footer>
+          </div>
         </fieldset>
         ${this._undoStack.length ? `<div class="edit-feedback" role="status"><span>${this._escape(this._undoStack.at(-1).label)}</span><button class="quiet" data-action="undo" ${this._saving ? "disabled" : ""}>Undo</button></div>` : ""}
       </main>`;
@@ -827,24 +832,48 @@ class AirSchedulerPanel extends HTMLElement {
 
   _renderSchedules() {
     const entries = this._scheduleEntriesForEntity(this._selectedEntity);
+    const disabled = entries.filter(({ schedule }) => !schedule.enabled);
     return `<div class="workspace"><section class="panel schedule-panel">
-      <div class="panel-head"><div><h2>Weekly schedule</h2><small>${this._escape(this._friendlyName(this._selectedEntity))} · Repeats every week</small></div><button class="quiet" data-action="add-segment">${this._icon("plus")}<span>Segment</span></button></div>
-      ${entries.length ? `<div class="legend">${SCHEDULE_PROFILES.map((p) => `<span><i class="swatch profile-${p}"></i>${this._profileLabel(p)}</span>`).join("")}</div>${this._renderWeekView(this._selectedEntity)}<div class="agenda">${this._renderSegmentList(entries)}</div><p class="calendar-caption">Select a block to edit its repeating segment. Temperatures use ${this._config.season} settings.</p>` : '<div class="empty"><p>No segments yet. Add a segment to get started.</p></div>'}
-      ${entries.length && !entries.some(({ schedule }) => schedule.enabled) ? '<div class="empty">All segments are disabled. The scheduler will leave this thermostat unchanged.</div>' : ""}
+      <div class="panel-head"><div class="view-switch" role="group" aria-label="Weekly schedule view">${["timeline", "week"].map((key) =>
+        `<button data-view="${key}" aria-pressed="${this._scheduleView === key}">${this._profileLabel(key)}</button>`).join("")}</div><button class="quiet" data-action="add-segment">${this._icon("plus")}<span>Segment</span></button></div>
+      ${entries.length ? `<div class="legend">${SCHEDULE_PROFILES.map((p) => `<span><i class="swatch profile-${p}"></i>${this._profileLabel(p)}</span>`).join("")}</div>${this._renderWeekView(this._selectedEntity)}<p class="calendar-caption">Select a block to edit its repeating segment. Temperatures use ${this._config.season} settings.</p>` : '<div class="empty"><p>No segments yet. Add a segment to get started.</p></div>'}
+      ${disabled.length ? `<div class="disabled-segments" role="group" aria-label="Disabled segments">
+        <small>Disabled</small>${disabled.map(({ schedule, index }) =>
+          `<button data-select-schedule="${index}" aria-pressed="${schedule.id === this._selectedSchedule}">${this._escape(schedule.name)} · ${this._escape(schedule.time)}</button>`
+        ).join("")}
+      </div>` : ""}
+      ${entries.length && disabled.length === entries.length ? '<div class="empty">All segments are disabled. The scheduler will leave this thermostat unchanged.</div>' : ""}
     </section>${this._renderInspector()}</div>`;
+  }
+
+  _blockDescription(day, b, schedule) {
+    return `${DAY_LABELS[day]} ${this._formatMinutes(b.startMinute)} to ${this._formatMinutes(b.endMinute)}: ${this._profileLabel(b.profile)} ${b.temperature}. Edit ${schedule.name}`;
   }
 
   _renderWeekView(entityId) {
     const blocks = this._weekBlocksForEntity(entityId);
+    if (this._scheduleView === "timeline") {
+      return `<div class="week-view timeline" aria-label="${this._escape(this._friendlyName(entityId))} weekly timeline">
+        <div class="axis">${[0, 6, 12, 18, 24].map(h => `<span>${this._hourLabel(h % 24)}</span>`).join("")}</div>
+        ${WEEK_VIEW_DAYS.map(day => `<div class="lane"><strong>${DAY_LABELS[day]}</strong><div class="track">
+          ${blocks.get(day).map(b => {
+            const schedule = this._config.schedules[b.index];
+            const label = this._profileLabel(b.profile);
+            const description = this._blockDescription(day, b, schedule);
+            return `<button class="week-block profile-${b.profile} ${schedule.id === this._selectedSchedule ? "selected-block" : ""}"
+              data-select-schedule="${b.index}" style="left:${b.top}%;width:${b.height}%"
+              aria-label="${this._escape(description)}" title="${this._escape(description)}">
+              <strong>${label}</strong><small> · ${this._escape(b.temperature)}</small>
+            </button>`;
+          }).join("")}
+        </div></div>`).join("")}
+      </div>`;
+    }
     return `<div class="week-view" aria-label="${this._escape(this._friendlyName(entityId))} weekly schedule"><div class="week-header"><div></div>${WEEK_VIEW_DAYS.map((day) => `<div>${DAY_LABELS[day]}</div>`).join("")}</div><div class="week-body"><div class="time-rail">${[0, 6, 12, 18, 24].map((h) => `<span style="top:${h / 24 * 100}%">${h === 24 ? "12 AM" : this._hourLabel(h)}</span>`).join("")}</div>${WEEK_VIEW_DAYS.map((day) => `<div class="week-column">${blocks.get(day).map((b) => {
       const schedule = this._config.schedules[b.index];
-      const description = `${DAY_LABELS[day]} ${this._formatMinutes(b.startMinute)} to ${this._formatMinutes(b.endMinute)}: ${this._profileLabel(b.profile)} ${b.temperature}. Edit ${schedule.name}`;
+      const description = this._blockDescription(day, b, schedule);
       return `<button class="week-block profile-${b.profile} ${schedule.id === this._selectedSchedule ? "selected-block" : ""}" data-select-schedule="${b.index}" style="top:${b.top}%;height:calc(${b.height}% - 2px)" aria-label="${this._escape(description)}" title="${this._escape(description)}"><strong>${this._profileLabel(b.profile)}</strong>${b.height >= 13 ? `<small>${this._escape(b.temperature)}</small>` : ""}</button>`;
     }).join("")}</div>`).join("")}</div></div>`;
-  }
-
-  _renderSegmentList(entries) {
-    return `<div class="segment-list">${[...entries].sort((a, b) => a.schedule.time.localeCompare(b.schedule.time)).map(({ schedule: s, index }) => `<button class="segment-row" data-select-schedule="${index}" aria-pressed="${s.id === this._selectedSchedule}"><span class="segment-time">${this._formatMinutes(this._timeToMinutes(s.time) ?? 0)}</span><span><strong>${this._escape(s.name)}</strong><small>${s.days.length === 7 ? "Every day" : WEEK_VIEW_DAYS.filter((d) => s.days.includes(d)).map((d) => DAY_LABELS[d]).join(", ")}${s.enabled ? "" : " · Disabled"}</small></span><span class="pill profile-${s.profile}">${this._profileLabel(s.profile)}</span></button>`).join("")}</div>`;
   }
 
   _renderInspector() {
@@ -857,7 +886,8 @@ class AirSchedulerPanel extends HTMLElement {
       <label class="field"><span>Starts at</span><input type="time" step="${s.time.split(":").length === 3 ? 1 : 60}" data-schedule="${index}" data-schedule-field="time" value="${this._escape(s.time)}" required></label>
       <label class="field"><span>Profile</span><select data-schedule="${index}" data-schedule-field="profile">${SCHEDULE_PROFILES.map((p) => `<option value="${p}" ${s.profile === p ? "selected" : ""}>${this._profileLabel(p)}</option>`).join("")}</select></label>
       <small class="edit-warning" data-conflict-warning role="${this._error && this._error === conflict?.message ? "alert" : "status"}" ${conflict ? "" : "hidden"}>${this._escape(conflict?.message || "")}</small>
-      <span class="field-caption">Repeat on</span><div class="days">${WEEK_VIEW_DAYS.map((d) => `<button data-schedule-day="${index}:${d}" aria-pressed="${s.days.includes(d)}" aria-label="${DAY_LABELS[d]}" ${s.days.length === 1 && s.days.includes(d) ? "disabled" : ""}>${DAY_LABELS[d].slice(0, 1)}</button>`).join("")}</div>
+      <div class="repeat"><span class="field-caption">Repeat on</span><div class="days">${WEEK_VIEW_DAYS.map((d) => `<button data-schedule-day="${index}:${d}" aria-pressed="${s.days.includes(d)}" aria-label="${DAY_LABELS[d]}" ${s.days.length === 1 && s.days.includes(d) ? "disabled" : ""}>${DAY_LABELS[d].slice(0, 1)}</button>`).join("")}</div>
+      </div>
       <div class="profile-summary"><strong>${this._escape(this._temperatureSummary(this._selectedEntity, s.profile))}</strong><small>${this._profileLabel(s.profile)} settings · ${this._profileLabel(this._config.season)}</small></div>
       <label class="check"><input type="checkbox" data-schedule="${index}" data-schedule-field="enabled" ${s.enabled ? "checked" : ""}>Segment enabled</label>
       <div class="inspector-actions"><button class="quiet danger" data-action="delete-segment">${this._icon("trash-can-outline")}Delete</button><button data-action="duplicate-segment">${this._icon("content-copy")}Duplicate</button></div>
@@ -920,7 +950,10 @@ class AirSchedulerPanel extends HTMLElement {
     if (data.action === "reload") { this._loadConfig(); return; }
     if (!this._config) return;
     this._syncFormToConfig();
-    if (data.season) {
+    if (data.view) {
+      this._scheduleView = data.view;
+      this._render();
+    } else if (data.season) {
       if (data.season !== this._config.season) this._setControl("season", data.season);
     } else if (data.tab) {
       this._tab = data.tab;
@@ -932,8 +965,9 @@ class AirSchedulerPanel extends HTMLElement {
     } else if (data.selectSchedule !== undefined) {
       this._selectedSchedule = this._config.schedules[Number(data.selectSchedule)].id;
       this._render();
-      if (window.matchMedia("(max-width: 760px)").matches || this.hasAttribute("narrow")) {
-        this._root.querySelector(".inspector")?.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+      const editor = this._root.querySelector(".inspector");
+      if (editor && (this.clientWidth <= 760 || this.hasAttribute("narrow") || editor.getBoundingClientRect().top >= this.getBoundingClientRect().bottom)) {
+        editor.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
       }
     } else if (data.scheduleDay) {
       const [index, day] = data.scheduleDay.split(":");
@@ -981,8 +1015,6 @@ class AirSchedulerPanel extends HTMLElement {
       this._markDirty();
       const heading = this._root.querySelector("[data-editor-heading]");
       if (heading && input.dataset.scheduleField === "name") heading.textContent = input.value;
-      const agenda = this._root.querySelector(".agenda");
-      if (agenda) agenda.innerHTML = this._renderSegmentList(this._scheduleEntriesForEntity(this._selectedEntity));
     } else if (input.id === "apply-on-start") {
       this._config.apply_on_start = input.checked;
       this._markDirty();
@@ -999,7 +1031,9 @@ class AirSchedulerPanel extends HTMLElement {
       warning.textContent = conflict?.message || "";
       warning.hidden = !conflict;
     }
-    if (input.matches("[data-room-picker]")) {
+    if (input.dataset.scheduleField === "enabled") {
+      this._render();
+    } else if (input.matches("[data-room-picker]")) {
       this._selectedEntity = input.value;
       this._selectedSchedule = null;
       this._render();
@@ -1010,11 +1044,14 @@ class AirSchedulerPanel extends HTMLElement {
       if (this._tab === "schedule") {
         const calendar = this._root.querySelector(".week-view");
         if (calendar) calendar.outerHTML = this._renderWeekView(this._selectedEntity);
-        const agenda = this._root.querySelector(".agenda");
-        if (agenda) agenda.innerHTML = this._renderSegmentList(this._scheduleEntriesForEntity(this._selectedEntity));
+        const entry = this._selectedEntry();
+        if (entry && !entry.schedule.enabled) {
+          const button = this._root.querySelector(`.disabled-segments [data-select-schedule="${entry.index}"]`);
+          if (button) button.textContent = `${entry.schedule.name} · ${entry.schedule.time}`;
+        }
         const summary = this._root.querySelector(".profile-summary strong");
         const caption = this._root.querySelector(".profile-summary small");
-        const s = this._selectedEntry()?.schedule;
+        const s = entry?.schedule;
         if (summary && s) summary.textContent = this._temperatureSummary(this._selectedEntity, s.profile);
         if (caption && s) caption.textContent = `${this._profileLabel(s.profile)} settings · ${this._profileLabel(this._config.season)}`;
       } else if (input.dataset.profile) {
@@ -1073,8 +1110,8 @@ class AirSchedulerPanel extends HTMLElement {
       .power-switch[aria-checked=true] .switch-track {background:var(--as-accent);justify-content:flex-end;}
       main {max-width:1540px;margin:0 auto;padding:26px;}
       fieldset {border:0;padding:0;margin:0;min-width:0;}
-      .heading {display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:24px;}
-      .subtitle {display:flex;align-items:center;gap:6px;margin-top:8px;color:var(--as-muted);font-size:12px;}
+      .heading {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;}
+      .subtitle {display:flex;align-items:center;gap:6px;color:var(--as-muted);font-size:12px;}
       .status-dot {display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--as-accent);flex-shrink:0;}
       .status-dot.paused {background:var(--as-muted);}
       .mode-controls {display:flex;gap:10px;flex-wrap:wrap;}
@@ -1085,7 +1122,40 @@ class AirSchedulerPanel extends HTMLElement {
       .tabs {display:flex;gap:24px;border-bottom:1px solid var(--as-line);margin-bottom:22px;}
       .tabs button {background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 0;color:var(--as-muted);}
       .tabs button[aria-pressed=true] {color:var(--as-accent);border-bottom-color:var(--as-accent);}
-      .room-cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px;margin-bottom:22px;}
+      .room-layout {display:grid;grid-template-columns:clamp(164px,18cqi,220px) minmax(0,1fr);gap:16px;align-items:start;}
+      .room-cards {display:grid;grid-template-columns:minmax(0,1fr);gap:10px;}
+      .room-content {min-width:0;}
+      .working-area.paused {filter:grayscale(78%);opacity:.86;--as-muted:color-mix(in srgb,var(--as-text) 82%,var(--as-surface));}
+      .working-area.paused:focus-within {opacity:.92;}
+      .notice.off-notice {justify-content:flex-start;background:var(--as-surface);border-left:4px solid var(--as-muted);}
+      .power-switch[aria-checked=false] {background:var(--as-soft);border:1px solid var(--as-line);font-weight:600;}
+      .view-switch {display:flex;flex-wrap:wrap;gap:2px;}
+      .view-switch button {padding:6px 10px;min-height:32px;border:none;font-size:13px;color:var(--as-muted);}
+      .view-switch button[aria-pressed=true],.disabled-segments button[aria-pressed=true],.room-card[aria-pressed=true] {background:var(--as-accent-bg);color:var(--as-accent);}
+      .schedule-panel .panel-head {flex-wrap:wrap;padding:12px 16px;gap:6px;}
+      .schedule-panel .panel-head button.quiet {color:var(--as-accent);}
+      .week-view.timeline {padding:12px 16px 16px;--day:40px;}
+      .axis {margin-left:var(--day);display:grid;grid-template-columns:1fr 2fr 2fr 2fr 1fr;font-size:11px;text-align:center;color:var(--as-muted);}
+      .axis span:first-child {text-align:left;}
+      .axis span:last-child {text-align:right;}
+      .lane {display:grid;grid-template-columns:var(--day) 1fr;align-items:center;margin-top:5px;font-size:12px;}
+      .track {position:relative;height:clamp(36px,4cqi,46px);background:var(--as-soft);}
+      .track button.week-block {container:segment / inline-size;height:100%;min-height:0;padding:0;flex-direction:row;align-items:center;justify-content:center;border-radius:6px;border-inline:1px solid var(--as-surface);white-space:nowrap;}
+      .track button.week-block small {display:block;overflow:hidden;text-overflow:ellipsis;}
+      @container segment (max-width:108px) {.track button.week-block small {display:none;}}
+      @container segment (max-width:40px) {.track button.week-block strong {display:none;}}
+      .track button.week-block:hover {box-shadow:inset 0 0 0 1px var(--as-accent);}
+      .track button.selected-block {box-shadow:inset 0 0 0 2px var(--as-accent);}
+      .track button.week-block:focus-visible {outline-offset:-3px;}
+      @container air-panel (min-width:761px) {
+        .inspector:not(.empty) {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:center;}
+        .inspector .field,.inspector .days,.inspector .profile-summary {margin:0;}
+        .inspector .eyebrow,.inspector [data-editor-heading] {display:none;}
+        .inspector .repeat,.inspector .inspector-actions {grid-column:span 2;}
+        .inspector .editor-help,.inspector .edit-warning {grid-column:1/-1;margin:0;}
+        .inspector .inspector-actions {justify-content:flex-end;margin:0;padding:0;border:none;}
+        .inspector .profile-summary {padding:8px;}
+      }
       button.room-card {display:block;text-align:left;padding:15px 16px;min-width:0;}
       .room-card[aria-pressed=true] {border-color:var(--as-accent);box-shadow:inset 0 0 0 1px var(--as-accent);}
       .room-head {display:flex;justify-content:space-between;gap:10px;margin-bottom:6px;}
@@ -1095,7 +1165,7 @@ class AirSchedulerPanel extends HTMLElement {
       .room-temperature small {font-size:12px;letter-spacing:0;margin-left:2px;}
       .room-foot {display:block;margin-top:6px;font-size:12px;color:var(--as-muted);}
       .mobile-room.field {display:none;}
-      .workspace {display:grid;grid-template-columns:minmax(0,1fr) 260px;align-items:start;gap:18px;}
+      .workspace {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;}
       .panel {min-width:0;background:var(--as-surface);border:1px solid var(--as-line);border-radius:10px;}
       .panel-head {display:flex;align-items:center;justify-content:space-between;gap:14px;padding:17px 18px;border-bottom:1px solid var(--as-line);}
       .panel-head small {display:block;margin-top:3px;}
@@ -1120,8 +1190,8 @@ class AirSchedulerPanel extends HTMLElement {
       .week-block small {font-size:11px;color:inherit;overflow-wrap:anywhere;}
       button.selected-block {box-shadow:inset 0 0 0 2px var(--as-accent);}
       .calendar-caption {padding:0 18px 16px;font-size:12px;color:var(--as-muted);}
-      .agenda {display:none;}
-      .inspector {position:sticky;top:85px;padding:18px;scroll-margin-top:85px;}
+      .inspector .field {min-width:0;}
+      .inspector {padding:18px;scroll-margin-top:85px;}
       .eyebrow {font-size:11px;color:var(--as-muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:6px;}
       .inspector h2 {font-size:18px;margin-bottom:20px;overflow-wrap:anywhere;}
       .field {display:block;margin-bottom:15px;}
@@ -1139,13 +1209,8 @@ class AirSchedulerPanel extends HTMLElement {
       .inspector-actions {display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:12px;padding-top:12px;border-top:1px solid var(--as-line);}
       .inspector-actions button {font-size:12px;padding:7px;}
       .editor-help {display:block;margin-top:13px;}
-      .segment-list {padding:0 16px;}
-      .segment-row {display:grid;grid-template-columns:65px minmax(0,1fr) auto;gap:10px;text-align:left;align-items:center;width:100%;padding:15px 0;border:0;border-bottom:1px solid var(--as-line);border-radius:0;background:transparent;}
-      .segment-row:last-child {border-bottom:0;}
-      .segment-row[aria-pressed=true] strong {color:var(--as-accent);}
-      .segment-row strong {font-weight:500;display:block;overflow-wrap:anywhere;}
-      .segment-row small {display:block;font-size:11px;margin-top:3px;}
-      .segment-time {font-size:12px;}
+      .disabled-segments {display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:0 16px 16px;}
+      .disabled-segments button {font-size:12px;overflow-wrap:anywhere;}
       .pill {display:inline-flex;align-items:center;padding:4px 8px;border-radius:5px;font-size:11px;white-space:nowrap;}
       .profile-intro {margin:0 0 18px;}
       .profile-intro small {display:block;margin-top:5px;}
@@ -1175,13 +1240,13 @@ class AirSchedulerPanel extends HTMLElement {
       .settings-note {margin-top:18px;color:var(--as-muted);font-size:12px;}
       .settings-note p {margin-bottom:7px;}
       @container air-panel (max-width:1000px) {
-        .workspace {grid-template-columns:minmax(0,1fr) 235px;gap:14px;}
+        .room-layout {gap:12px;}
         button.week-block {font-size:11px;padding:5px 3px;}
         .week-block small {display:none;}
         main {padding:22px;}
       }
       @container air-panel (max-width:760px) {
-        .topbar {padding:10px 14px;gap:7px;}
+        .topbar {padding:10px 14px;gap:7px;flex-wrap:wrap;}
         .topbar>strong {font-size:16px;}
         .top-actions {gap:8px;}
         .save-status {display:none;}
@@ -1194,30 +1259,39 @@ class AirSchedulerPanel extends HTMLElement {
         .tabs button {font-size:13px;gap:5px;}
         .room-cards {display:none;}
         .mobile-room.field {display:block;margin-bottom:18px;}
-        .workspace {grid-template-columns:minmax(0,1fr);gap:16px;}
-        .week-view,.legend,.calendar-caption {display:none;}
-        .agenda {display:block;}
-        .inspector {position:static;}
+        .room-layout {display:block;}
+        .week-view.timeline {--day:30px;padding-inline:8px;}
+        .axis span {white-space:nowrap;}
+        .week-header,.week-body {grid-template-columns:38px repeat(7,minmax(0,1fr));gap:2px;}
+        .week-column button.week-block {align-items:center;padding-inline:0;}
+        .inspector-actions {flex-wrap:wrap;}
         .profile-grid {grid-template-columns:1fr;}
         .notice {align-items:flex-start;flex-direction:column;}
         .days button {min-height:40px;font-size:12px;}
         input:not([type=checkbox]),select {font-size:16px;min-height:42px;}
       }
-      :host([narrow]) .room-cards,:host([narrow]) .week-view,:host([narrow]) .legend,:host([narrow]) .calendar-caption {display:none;}
-      :host([narrow]) .mobile-room.field,:host([narrow]) .agenda {display:block;}
-      :host([narrow]) .workspace {grid-template-columns:minmax(0,1fr);}
-      :host([narrow]) .inspector {position:static;}
+      :host([narrow]) .room-layout {display:block;}
+      :host([narrow]) .room-cards {display:none;}
+      :host([narrow]) .mobile-room.field {display:block;margin-bottom:16px;}
+      @container air-panel (max-width:450px) {
+        .week-column strong {writing-mode:vertical-rl;}
+        .mode-controls button {padding-inline:6px;}
+        .tabs {gap:10px;justify-content:space-between;}
+        .tabs ha-icon {display:none;}
+        .notice.off-notice {flex-direction:row;}
+      }
       @container air-panel (max-width:380px) {
         .topbar {padding:9px 8px;gap:4px;}
         .topbar>strong {font-size:14px;}
         .top-actions {gap:3px;}
         .power-switch {padding:5px;gap:4px;}
-        .power-switch>span:first-of-type {display:none;}
+        .power-switch[aria-checked=true]>span:first-of-type {display:none;}
         .topbar #save {padding:8px;}
         .topbar #save ha-icon {display:none;}
+        .schedule-panel .panel-head {padding:8px;}
+        .view-switch button,.schedule-panel .panel-head button.quiet {padding-inline:6px;}
         .tabs {gap:12px;}
         .tabs ha-icon {display:none;}
-        .segment-row {grid-template-columns:57px minmax(0,1fr) auto;gap:7px;}
       }
       @media(pointer:coarse) {button,.days button {min-height:44px;}button.week-block {min-height:0;}.check {min-height:44px;}}
       @media(prefers-reduced-motion:no-preference) {.switch-track {transition:background .15s;}}
