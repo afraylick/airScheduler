@@ -708,9 +708,13 @@ class AirSchedulerPanel extends HTMLElement {
     if (revert) revert.hidden = !this._dirty;
   }
 
-  _selectValidItems() {
-    if (!this._config.entities.includes(this._selectedEntity)) {
-      this._selectedEntity = this._config.entities[0] || null;
+  _visibleRooms() {
+    return this._config.entities.filter((id) => this._enabledForSeason(id));
+  }
+
+  _selectValidItems(rooms) {
+    if (!rooms.includes(this._selectedEntity)) {
+      this._selectedEntity = rooms[0] || null;
     }
     const entries = this._scheduleEntriesForEntity(this._selectedEntity);
     if (!entries.some(({ schedule }) => schedule.id === this._selectedSchedule)) {
@@ -823,7 +827,8 @@ class AirSchedulerPanel extends HTMLElement {
       this._root.innerHTML = `${this._style()}<header class="topbar">${this._menuButton()}<strong>Air Scheduler</strong></header><main><div class="notice" role="${this._error ? "alert" : "status"}">${this._escape(this._error || "Loading Air Scheduler…")}${this._error ? '<button data-action="reload">Retry</button>' : ""}</div></main>`;
       return;
     }
-    this._selectValidItems();
+    const rooms = this._visibleRooms();
+    this._selectValidItems(rooms);
     const config = this._config;
     const selected = this._selectedEntry();
     const inlineConflict = this._tab === "schedule" && selected ? this._scheduleConflict(selected.index) : null;
@@ -855,13 +860,17 @@ class AirSchedulerPanel extends HTMLElement {
           </div>
           ${!config.enabled ? `<div class="notice off-notice" role="status">${this._icon("power")}<div><strong>Air Scheduler is off</strong>Scheduled changes and manual profile actions are stopped. Thermostats keep their current settings.${config.vacation_mode ? " Vacation hold will resume when you turn Air Scheduler on." : ""}</div></div>` : config.vacation_mode ? `<div class="notice vacation-notice"><div><strong>Vacation mode is on</strong>Each enabled thermostat holds its ${config.season} Vacation settings. Scheduled changes are paused.</div><button data-action="vacation">Resume schedule</button></div>` : ""}
           <div class="working-area${config.enabled ? "" : " paused"}">
-          ${this._tab === "manage" ? this._renderManage() : config.entities.length ? `
+          ${this._tab === "manage" ? this._renderManage() : rooms.length ? `
             <div class="room-layout">
-              ${this._renderRooms()}
+              ${this._renderRooms(rooms)}
               <div class="room-content">
-                ${this._enabledForSeason(this._selectedEntity) ? "" : `<div class="notice" role="status">${this._escape(this._friendlyName(this._selectedEntity))} is disabled for ${this._profileLabel(config.season)}. You can still edit its schedule and settings.</div>`}
                 ${this._tab === "profiles" ? this._renderProfileGrid() : this._renderSchedules()}</div>
             </div>
+          ` : config.entities.length ? `
+            <section class="panel empty"><h2>No thermostats enabled for ${this._profileLabel(config.season)}</h2>
+              <p>Enable a thermostat for this season or switch seasons.</p>
+              <button data-tab="manage">Manage thermostats</button>
+            </section>
           ` : `<section class="panel empty"><h2>Start with a thermostat</h2><p>Add a climate entity, then build your weekly schedule.</p>${this._entityPicker()}</section>`}
           <footer><label class="check"><input type="checkbox" id="apply-on-start" ${config.apply_on_start ? "checked" : ""}>Apply current schedule on HA restart</label><span>One weekly schedule · ${this._profileLabel(config.season)} profile settings</span></footer>
           </div>
@@ -874,12 +883,12 @@ class AirSchedulerPanel extends HTMLElement {
     return `<button class="menu-button quiet" data-action="menu" aria-label="Open Home Assistant sidebar">${this._icon("menu")}</button>`;
   }
 
-  _renderRooms() {
+  _renderRooms(rooms = this._visibleRooms()) {
     const profiles = this._scheduledProfiles();
-    return `<div class="room-cards" aria-label="Thermostats">${this._config.entities.map((id) => {
+    return `<div class="room-cards" aria-label="Thermostats">${rooms.map((id) => {
       const scheduled = this._scheduleStatus(id, profiles);
       return `<button class="room-card" data-room="${this._escape(id)}" aria-pressed="${id === this._selectedEntity}"><span class="room-head"><strong>${this._escape(this._friendlyName(id))}</strong>${this._icon("thermostat")}</span><span class="room-temperature"><span data-live-temperature="${this._escape(id)}">${this._escape(this._liveTemperature(id))}</span><small>${this._escape(this._unit(id).replace("°", ""))}</small></span><span class="room-foot"><span data-live-action="${this._escape(id)}">${this._escape(this._liveAction(id))}</span> · <span data-scheduled="${this._escape(id)}">${scheduled}</span></span></button>`;
-    }).join("")}</div><label class="mobile-room field"><span>Thermostat</span><select data-room-picker>${this._config.entities.map((id) => `<option value="${this._escape(id)}" ${id === this._selectedEntity ? "selected" : ""}>${this._escape(this._friendlyName(id))}</option>`).join("")}</select></label>`;
+    }).join("")}</div><label class="mobile-room field"><span>Thermostat</span><select data-room-picker>${rooms.map((id) => `<option value="${this._escape(id)}" ${id === this._selectedEntity ? "selected" : ""}>${this._escape(this._friendlyName(id))}</option>`).join("")}</select></label>`;
   }
 
   _renderSchedules() {

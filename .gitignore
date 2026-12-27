@@ -4,3 +4,6 @@ __pycache__/
 
 # Local project notes
 /AIR_SCHEDULER_CHATGPT_CONTEXT.md
+
+# Local source backups
+/AirScheduler-*-source.zip

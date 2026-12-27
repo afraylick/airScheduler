@@ -62,6 +62,42 @@ function panel() {
   assert.equal(live._config.schedules.length, 0);
   console.log('PASS: escaped thermostat data, time zones, week rollover, seconds and empty targets');
 
+  const seasonal = panel();
+  delete seasonal._render;
+  seasonal._addEntity("climate.office");
+  seasonal._config.seasonal_enabled["climate.office"].summer = false;
+  seasonal._config.seasonal_enabled[room].winter = false;
+  await seasonal._saveConfig();
+  const html = () => seasonal._root.innerHTML.split("</style>").pop();
+  function checkRooms(visible, hidden) {
+    assert.equal(seasonal._selectedEntity, visible);
+    assert.ok(html().includes(`data-room="${visible}"`));
+    assert.ok(html().includes(`<option value="${visible}" selected`));
+    assert.ok(!html().includes(hidden));
+  }
+  checkRooms(room, "climate.office");
+  assert.equal(seasonal._selectedSchedule, "morning");
+  await seasonal._setControl("season", "winter");
+  checkRooms("climate.office", room);
+  assert.equal(seasonal._selectedSchedule, null);
+  seasonal._tab = "profiles";
+  seasonal._render();
+  checkRooms("climate.office", room);
+  seasonal._config.seasonal_enabled["climate.office"].winter = false;
+  await seasonal._saveConfig();
+  assert.equal(seasonal._selectedEntity, null);
+  assert.match(html(), /No thermostats enabled for Winter/);
+  assert.doesNotMatch(html(), /data-room-picker|data-room=|data-setting=/);
+  seasonal._handleClick({target: {closest: () => ({dataset: {tab: "manage"}})}});
+  assert.match(html(), /data-thermostat="climate.room"/);
+  assert.match(html(), /data-thermostat="climate.office"/);
+  seasonal._tab = "schedule";
+  await seasonal._setControl("season", "summer");
+  checkRooms(room, "climate.office");
+  assert.equal(seasonal._selectedSchedule, "morning");
+  assert.equal(seasonal._config.profiles.home[room].temperature, 74);
+  console.log("PASS: seasonal desktop and mobile lists, selection fallback, empty season and preserved settings");
+
   const ui = panel();
   delete ui._render; // Exercise the real markup against the simulated config.
   ui.clientWidth = 980;

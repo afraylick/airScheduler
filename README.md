@@ -38,7 +38,7 @@ The master Off switch works independently of draft validation: it stops scheduli
 
 Summer and Winter share **one weekly schedule**. Each season stores independent Home, Away, Sleep and Vacation settings for every thermostat. For example, Home can cool to 74 in Summer and heat to 68 in Winter, at the same scheduled times.
 
-On **Thermostats**, use the **Summer** and **Winter** switches to the right of **Remove**, then select **Save**. Both switches default to on. You can turn off either season or both. Air Scheduler leaves that thermostat unchanged while disabled, including during Vacation, restarts and manual profile calls. Its schedules and settings stay editable. When the scheduler is on, re-enabling a thermostat for the current season applies its current scheduled profile or Vacation hold.
+On **Thermostats**, use the **Summer** and **Winter** switches to the right of **Remove**, then select **Save**. Both switches default to on. You can turn off either season or both. Air Scheduler leaves that thermostat unchanged while disabled, including during Vacation, restarts and manual profile calls. The Schedule and State settings lists hide thermostats disabled for the selected season. Their schedules and settings are preserved. You can re-enable them under **Thermostats**. When the scheduler is on, re-enabling a thermostat for the current season applies its current scheduled profile or Vacation hold.
 
 The season control saves all pending edits and, while Air Scheduler is on, immediately applies the selected season’s currently scheduled profile (or Vacation settings if Vacation mode is on). Seasons are selected manually; they do not change automatically with the calendar.
 
@@ -188,6 +188,8 @@ entity_id:
 ```
 
 ## Upgrade Notes
+
+Version 0.5.3 hides thermostats disabled for the active season in the desktop sidebar and mobile picker. If the selected thermostat is hidden, the panel selects the first enabled thermostat. Restart Home Assistant and refresh the browser after updating.
 
 Version 0.5.2 adds the At Home override and per-thermostat Summer and Winter switches. Existing thermostats stay enabled for both seasons by default. Direct user calls to all three actions now require admin access. Restart Home Assistant and refresh the browser after updating.
 

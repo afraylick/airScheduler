@@ -62,7 +62,7 @@ PANEL_URL_PATH = "air-scheduler"
 PROFILES = ("home", "away", "sleep", "vacation")
 SEASONS = ("summer", "winter")
 FRONTEND_PATH = Path(__file__).parent / "frontend"
-FRONTEND_URL = f"/{DOMAIN}/frontend/air-scheduler-panel.js?v=0.5.2"
+FRONTEND_URL = f"/{DOMAIN}/frontend/air-scheduler-panel.js?v=0.5.3"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     CONF_ENABLED: True,
