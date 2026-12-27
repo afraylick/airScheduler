@@ -56,12 +56,12 @@ class AirSchedulerPanel extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     this.toggleAttribute("dark", Boolean(hass.themes?.darkMode));
-    if (!this._config && !this._loading && this.isConnected) this._loadConfig();
+    if (!this._config && !this._loading && !this._error && this.isConnected) this._loadConfig();
     else if (this._config) this._refreshLiveState();
   }
 
   async _loadConfig() {
-    if (!this._hass) {
+    if (!this._hass || this._loading) {
       return;
     }
     this._loading = true;
@@ -235,7 +235,7 @@ class AirSchedulerPanel extends HTMLElement {
       }
     }
     if (this._config.enabled && this._config.vacation_mode) {
-      const missing = this._config.entities.filter((id) => !Object.keys(this._config.profiles.vacation[id] || {}).length);
+      const missing = this._config.entities.filter((id) => this._enabledForSeason(id) && !Object.keys(this._config.profiles.vacation[id] || {}).length);
       if (missing.length) {
         this._tab = "profiles";
         this._selectedEntity = missing[0];
@@ -261,6 +261,13 @@ class AirSchedulerPanel extends HTMLElement {
     this._config.entities = Array.isArray(this._config.entities)
       ? [...new Set(this._config.entities)]
       : [];
+    const atHome = this._config.at_home;
+    this._config.at_home = { enabled: atHome?.enabled === true, person: atHome?.person || "anyone" };
+    const flags = this._config.seasonal_enabled;
+    this._config.seasonal_enabled = Object.fromEntries(this._config.entities.map((id) => [id, {
+      summer: flags?.[id]?.summer !== false,
+      winter: flags?.[id]?.winter !== false,
+    }]));
     this._config.profiles = this._config.profiles || {};
     this._config.schedules = Array.isArray(this._config.schedules)
       ? this._config.schedules
@@ -278,7 +285,7 @@ class AirSchedulerPanel extends HTMLElement {
     const usedScheduleIds = new Set();
     for (const schedule of this._config.schedules) {
       const targetEntities = [...new Set(
-        Array.isArray(schedule.entities) && schedule.entities.length
+        Array.isArray(schedule.entities)
           ? schedule.entities
           : this._config.entities
       )].filter((entityId) => this._config.entities.includes(entityId));
@@ -332,6 +339,7 @@ class AirSchedulerPanel extends HTMLElement {
       return;
     }
     this._config.entities.push(entityId);
+    this._config.seasonal_enabled[entityId] = { summer: true, winter: true };
     for (const season of ["summer", "winter"]) {
       for (const profile of PROFILES) this._config.seasonal_profiles[season][profile][entityId] = {};
     }
@@ -344,12 +352,14 @@ class AirSchedulerPanel extends HTMLElement {
     this._pushUndo({
       kind: "entity", label: "Thermostat removed", entityId,
       index: this._config.entities.indexOf(entityId),
+      seasons: { ...this._config.seasonal_enabled[entityId] },
       profiles: Object.fromEntries(["summer", "winter"].map((season) => [season,
         Object.fromEntries(PROFILES.map((profile) => [profile, structuredClone(this._config.seasonal_profiles[season][profile][entityId] || {})]))
       ])),
       schedules: this._config.schedules.map((schedule, index) => ({ schedule: structuredClone(schedule), index }))
         .filter(({ schedule }) => schedule.entities.includes(entityId)),
     });
+    delete this._config.seasonal_enabled[entityId];
     this._config.entities = this._config.entities.filter((item) => item !== entityId);
     for (const season of ["summer", "winter"]) {
       for (const profile of PROFILES) delete this._config.seasonal_profiles[season][profile][entityId];
@@ -437,6 +447,7 @@ class AirSchedulerPanel extends HTMLElement {
     if (!item) return;
     if (item.kind === "entity") {
       const { entityId } = item;
+      this._config.seasonal_enabled[entityId] ??= item.seasons;
       if (!this._config.entities.includes(entityId)) this._config.entities.splice(item.index, 0, entityId);
       for (const season of ["summer", "winter"]) {
         for (const profile of PROFILES) {
@@ -730,39 +741,80 @@ class AirSchedulerPanel extends HTMLElement {
     return this._profileLabel(String(state.attributes.hvac_action || state.state).replace(/_/g, " "));
   }
 
-  _scheduledProfile(entityId) {
-    try {
-      const parts = new Intl.DateTimeFormat("en-US", {
-        timeZone: this._hass.config.time_zone,
-        weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-      }).formatToParts(new Date());
-      const part = (type) => parts.find((p) => p.type === type)?.value;
-      const day = WEEK_VIEW_DAYS.indexOf(part("weekday").toLowerCase());
-      const minute = Number(part("hour")) * 60 + Number(part("minute"));
-      return this._weekBlocksForEntity(entityId).get(WEEK_VIEW_DAYS[day])
-        ?.find((block) => block.startMinute <= minute && minute < block.endMinute)?.profile;
-    } catch (_) {
-      return null;
+  _scheduledProfiles(now = new Date()) {
+    // Resolve all room labels in one pass, without constructing timeline blocks.
+    const profiles = new Map();
+    if (!this._config.enabled || this._config.vacation_mode) return profiles;
+    const timeZone = this._hass.config?.time_zone;
+    if (!timeZone) return profiles;
+    if (this._clockZone !== timeZone) {
+      try {
+        this._clockFormat = new Intl.DateTimeFormat("en-US", {
+          timeZone, weekday: "short", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+        });
+      } catch (_) {
+        return profiles;
+      }
+      this._clockZone = timeZone;
     }
+    const parts = this._clockFormat.formatToParts(now);
+    const part = (type) => parts.find((p) => p.type === type).value;
+    const today = WEEK_VIEW_DAYS.indexOf(part("weekday").toLowerCase());
+    const current = today * 86400 + Number(part("hour")) * 3600 + Number(part("minute")) * 60 + Number(part("second"));
+    const ages = new Map();
+    for (const schedule of this._config.schedules) {
+      if (!schedule.enabled) continue;
+      const minutes = this._timeToMinutes(schedule.time);
+      if (minutes === null) continue;
+      const start = minutes * 60 + Number(schedule.time.split(":")[2] || 0);
+      for (const day of schedule.days) {
+        const age = (current - WEEK_VIEW_DAYS.indexOf(day) * 86400 - start + 604800) % 604800;
+        for (const id of schedule.entities) {
+          if (age <= (ages.get(id) ?? Infinity)) {
+            ages.set(id, age);
+            profiles.set(id, schedule.profile);
+          }
+        }
+      }
+    }
+    return profiles;
   }
 
   _refreshLiveState() {
     if (!this._config) return;
+    const picker = this._root.querySelector("#home-person");
+    if (picker) {
+      const options = this._personOptions();
+      if (options !== this._lastPersonOptions) {
+        picker.innerHTML = options;
+        this._lastPersonOptions = options;
+      }
+      this._root.querySelector("[data-home-status]").textContent = this._presenceStatus();
+    }
     this._root.querySelectorAll("[data-live-temperature]").forEach((node) => {
       node.textContent = this._liveTemperature(node.dataset.liveTemperature);
     });
     this._root.querySelectorAll("[data-live-action]").forEach((node) => {
       node.textContent = this._liveAction(node.dataset.liveAction);
     });
-    this._root.querySelectorAll("[data-scheduled]").forEach((node) => {
-      node.textContent = this._scheduleStatus(node.dataset.scheduled);
+    const rooms = this._root.querySelectorAll("[data-scheduled]");
+    if (!rooms.length) return;
+    const profiles = this._scheduledProfiles();
+    rooms.forEach((node) => {
+      node.textContent = this._scheduleStatus(node.dataset.scheduled, profiles);
     });
   }
 
-  _scheduleStatus(entityId) {
+  _enabledForSeason(id) {
+    return this._config.seasonal_enabled[id][this._config.season];
+  }
+
+  _scheduleStatus(entityId, profiles = this._scheduledProfiles()) {
     if (!this._config.enabled) return "Scheduler off";
+    if (!this._enabledForSeason(entityId)) return `Off for ${this._config.season}`;
     if (this._config.vacation_mode) return "Vacation hold";
-    const profile = this._scheduledProfile(entityId);
+    const profile = profiles.get(entityId);
+    if (profile === "away" && this._config.at_home.enabled && this._someoneHome()) return "Home (Away overridden)";
     return profile ? `Scheduled: ${this._profileLabel(profile)}` : "No active segments";
   }
 
@@ -775,8 +827,6 @@ class AirSchedulerPanel extends HTMLElement {
     const config = this._config;
     const selected = this._selectedEntry();
     const inlineConflict = this._tab === "schedule" && selected ? this._scheduleConflict(selected.index) : null;
-    const stateText = !config.enabled ? "Scheduler off · Thermostats unchanged" :
-      config.vacation_mode ? "Vacation hold active" : "Weekly scheduling";
     this._root.innerHTML = `${this._style()}
       <header class="topbar">
         ${this._menuButton()}<strong>Air Scheduler</strong>
@@ -793,7 +843,9 @@ class AirSchedulerPanel extends HTMLElement {
         ${this._error && this._error !== inlineConflict?.message ? `<div class="notice error" role="alert">${this._escape(this._error)}</div>` : ""}
         <fieldset ${this._saving ? "disabled" : ""}>
           <div class="heading">
-            <div><div class="subtitle"><span class="status-dot ${config.enabled ? "" : "paused"}"></span>${stateText} · ${config.entities.length} thermostat${config.entities.length === 1 ? "" : "s"}</div></div>
+            <nav class="tabs" aria-label="Working area">
+              ${[["schedule", "calendar-month", "Schedule"], ["profiles", "tune", "State settings"], ["manage", "cog-outline", "Thermostats"]].map(([tab, icon, label]) => `<button data-tab="${tab}" aria-pressed="${this._tab === tab}">${this._icon(icon)}${label}</button>`).join("")}
+            </nav>
             <div class="mode-controls">
               <div class="season-switch" role="group" aria-label="Active season">
                 ${["summer", "winter"].map((season) => `<button data-season="${season}" aria-pressed="${config.season === season}">${this._icon(season === "summer" ? "white-balance-sunny" : "snowflake")}${this._profileLabel(season)}</button>`).join("")}
@@ -801,15 +853,14 @@ class AirSchedulerPanel extends HTMLElement {
               <button data-action="vacation" class="${config.vacation_mode ? "vacation-selected" : ""}" aria-pressed="${config.vacation_mode}" ${!config.entities.length ? "disabled" : ""}>${this._icon("airplane")}Vacation</button>
             </div>
           </div>
-          ${!config.enabled ? `<div class="notice off-notice" role="status">${this._icon("power")}<div><strong>Air Scheduler is off</strong>Scheduled changes and manual profile actions are stopped. Thermostats keep their current settings.${config.vacation_mode ? " Vacation hold will resume when you turn Air Scheduler on." : ""}</div></div>` : config.vacation_mode ? `<div class="notice vacation-notice"><div><strong>Vacation mode is on</strong>Every thermostat holds its ${config.season} Vacation settings. Scheduled changes are paused.</div><button data-action="vacation">Resume schedule</button></div>` : ""}
+          ${!config.enabled ? `<div class="notice off-notice" role="status">${this._icon("power")}<div><strong>Air Scheduler is off</strong>Scheduled changes and manual profile actions are stopped. Thermostats keep their current settings.${config.vacation_mode ? " Vacation hold will resume when you turn Air Scheduler on." : ""}</div></div>` : config.vacation_mode ? `<div class="notice vacation-notice"><div><strong>Vacation mode is on</strong>Each enabled thermostat holds its ${config.season} Vacation settings. Scheduled changes are paused.</div><button data-action="vacation">Resume schedule</button></div>` : ""}
           <div class="working-area${config.enabled ? "" : " paused"}">
-          <nav class="tabs" aria-label="Working area">
-            ${[["schedule", "calendar-month", "Schedule"], ["profiles", "tune", "State settings"], ["manage", "cog-outline", "Thermostats"]].map(([tab, icon, label]) => `<button data-tab="${tab}" aria-pressed="${this._tab === tab}">${this._icon(icon)}${label}</button>`).join("")}
-          </nav>
           ${this._tab === "manage" ? this._renderManage() : config.entities.length ? `
             <div class="room-layout">
               ${this._renderRooms()}
-              <div class="room-content">${this._tab === "profiles" ? this._renderProfileGrid() : this._renderSchedules()}</div>
+              <div class="room-content">
+                ${this._enabledForSeason(this._selectedEntity) ? "" : `<div class="notice" role="status">${this._escape(this._friendlyName(this._selectedEntity))} is disabled for ${this._profileLabel(config.season)}. You can still edit its schedule and settings.</div>`}
+                ${this._tab === "profiles" ? this._renderProfileGrid() : this._renderSchedules()}</div>
             </div>
           ` : `<section class="panel empty"><h2>Start with a thermostat</h2><p>Add a climate entity, then build your weekly schedule.</p>${this._entityPicker()}</section>`}
           <footer><label class="check"><input type="checkbox" id="apply-on-start" ${config.apply_on_start ? "checked" : ""}>Apply current schedule on HA restart</label><span>One weekly schedule · ${this._profileLabel(config.season)} profile settings</span></footer>
@@ -824,9 +875,10 @@ class AirSchedulerPanel extends HTMLElement {
   }
 
   _renderRooms() {
+    const profiles = this._scheduledProfiles();
     return `<div class="room-cards" aria-label="Thermostats">${this._config.entities.map((id) => {
-      const scheduled = this._scheduleStatus(id);
-      return `<button class="room-card" data-room="${this._escape(id)}" aria-pressed="${id === this._selectedEntity}"><span class="room-head"><strong>${this._escape(this._friendlyName(id))}</strong>${this._icon("thermostat")}</span><span class="room-temperature"><span data-live-temperature="${this._escape(id)}">${this._liveTemperature(id)}</span><small>${this._escape(this._unit(id).replace("°", ""))}</small></span><span class="room-foot"><span data-live-action="${this._escape(id)}">${this._escape(this._liveAction(id))}</span> · <span data-scheduled="${this._escape(id)}">${scheduled}</span></span></button>`;
+      const scheduled = this._scheduleStatus(id, profiles);
+      return `<button class="room-card" data-room="${this._escape(id)}" aria-pressed="${id === this._selectedEntity}"><span class="room-head"><strong>${this._escape(this._friendlyName(id))}</strong>${this._icon("thermostat")}</span><span class="room-temperature"><span data-live-temperature="${this._escape(id)}">${this._escape(this._liveTemperature(id))}</span><small>${this._escape(this._unit(id).replace("°", ""))}</small></span><span class="room-foot"><span data-live-action="${this._escape(id)}">${this._escape(this._liveAction(id))}</span> · <span data-scheduled="${this._escape(id)}">${scheduled}</span></span></button>`;
     }).join("")}</div><label class="mobile-room field"><span>Thermostat</span><select data-room-picker>${this._config.entities.map((id) => `<option value="${this._escape(id)}" ${id === this._selectedEntity ? "selected" : ""}>${this._escape(this._friendlyName(id))}</option>`).join("")}</select></label>`;
   }
 
@@ -909,7 +961,7 @@ class AirSchedulerPanel extends HTMLElement {
     } else {
       const numeric = NUMBER_FIELDS.includes(key);
       const climate = this._hass.states[entityId]?.attributes || {};
-      const limits = TEMPERATURE_FIELDS.includes(key) ? `step="${climate.target_temp_step || "any"}" ${climate.min_temp != null ? `min="${Number(climate.min_temp)}"` : ""} ${climate.max_temp != null ? `max="${Number(climate.max_temp)}"` : ""}` : key === "humidity" ? 'min="0" max="100" step="1"' : "";
+      const limits = TEMPERATURE_FIELDS.includes(key) ? `step="${this._escape(climate.target_temp_step || "any")}" ${climate.min_temp != null ? `min="${Number(climate.min_temp)}"` : ""} ${climate.max_temp != null ? `max="${Number(climate.max_temp)}"` : ""}` : key === "humidity" ? 'min="0" max="100" step="1"' : "";
       control = `<input ${attrs} type="${numeric ? "number" : "text"}" value="${this._escape(settings[key] ?? "")}" ${limits} ${key === "fan_mode" ? `list="fan-${profile}"` : ""}>${key === "fan_mode" ? `<datalist id="fan-${profile}">${this._fanModes(entityId).map((mode) => `<option value="${this._escape(mode)}"></option>`).join("")}</datalist>` : ""}`;
     }
     return `<label class="field"><span>${label}</span>${control}</label>`;
@@ -934,8 +986,77 @@ class AirSchedulerPanel extends HTMLElement {
     return `<div class="entity-add"><label class="field"><span>Add thermostat</span><select id="entity-picker" ${available.length ? "" : "disabled"}><option value="">${available.length ? "Choose a climate entity…" : "No additional climate entities"}</option>${available.map((id) => `<option value="${this._escape(id)}">${this._escape(this._friendlyName(id))}</option>`).join("")}</select></label><button data-action="add-entity" ${available.length ? "" : "disabled"}>${this._icon("plus")}Add</button></div>`;
   }
 
+  _personIds() {
+    return Object.keys(this._hass.states).filter(id => id.startsWith("person."));
+  }
+
+  _someoneHome() {
+    const person = this._config.at_home.person;
+    const ids = person === "anyone" ? this._personIds() : [person];
+    return ids.some(id => this._hass.states[id]?.state === "home");
+  }
+
+  _personOptions() {
+    const selected = this._config.at_home.person;
+    const ids = this._personIds().sort((a, b) => this._friendlyName(a).localeCompare(this._friendlyName(b)));
+    if (selected !== "anyone" && !ids.includes(selected)) ids.push(selected);
+    return ["anyone", ...ids].map(id => {
+      const label = id === "anyone" ? "Anyone" : this._hass.states[id] ? this._friendlyName(id) : `${id} (unavailable)`;
+      return `<option value="${this._escape(id)}" ${id === selected ? "selected" : ""}>${this._escape(label)}</option>`;
+    }).join("");
+  }
+
+  _presenceStatus() {
+    const { person } = this._config.at_home;
+    if (person === "anyone") {
+      if (!this._personIds().length) return "No people configured in Home Assistant";
+      return this._someoneHome() ? "Someone is home" : "Nobody detected at home";
+    }
+    const state = this._hass.states[person]?.state;
+    if (!state || ["unknown", "unavailable"].includes(state)) return "Presence unavailable";
+    return state === "home" ? "Home" : "Away";
+  }
+
+  _renderAtHome() {
+    const { enabled } = this._config.at_home;
+    this._lastPersonOptions = this._personOptions();
+    return `<section class="panel at-home" aria-label="At Home override">
+      <div><h2>At Home</h2>
+        <small>Use Home instead of scheduled Away while the selected person is home. Anyone includes all Home Assistant people.</small>
+      </div>
+      <label class="field"><span>Person</span><select id="home-person">${this._lastPersonOptions}</select>
+        <small data-home-status aria-live="polite">${this._presenceStatus()}</small>
+      </label>
+      <button role="switch" aria-label="At Home override" data-action="at-home" aria-checked="${enabled}">
+        <span>${enabled ? "On" : "Off"}</span><span class="switch-track" aria-hidden="true"><span></span></span>
+      </button>
+    </section>`;
+  }
+
   _renderManage() {
-    return `<section class="panel manage-panel"><div class="panel-head"><div><h2>Managed thermostats</h2><small>Removing a thermostat removes its segments and both seasons’ settings.</small></div></div><div class="manage-body">${this._entityPicker()}${this._config.entities.map((id) => `<div class="managed-row"><div><strong>${this._escape(this._friendlyName(id))}</strong><small>${this._escape(id)}</small></div><button class="danger" data-remove-entity="${this._escape(id)}">Remove</button></div>`).join("")}</div></section><div class="settings-note"><p>Turning off saves only the power state and keeps your draft. Turning on, season and Vacation changes save all edits immediately.</p><p>Summer and Winter each keep their own Home, Away, Sleep and Vacation settings. Turning Air Scheduler off leaves thermostats unchanged.</p></div>`;
+    const rows = this._config.entities.map((id) => {
+      const name = this._escape(this._friendlyName(id));
+      const entity = this._escape(id);
+      const switches = ["summer", "winter"].map((season) => {
+        const label = this._profileLabel(season);
+        return `<button class="season-toggle" role="switch" data-thermostat="${entity}" data-season-toggle="${season}"
+          aria-label="${label} for ${name}" aria-checked="${this._config.seasonal_enabled[id][season]}">
+          ${label}<span class="switch-track" aria-hidden="true"><span></span></span>
+        </button>`;
+      }).join("");
+      return `<div class="managed-row">
+        <div><strong>${name}</strong><small>${entity}</small></div>
+        <button class="danger" data-remove-entity="${entity}">Remove</button>
+        ${switches}
+      </div>`;
+    }).join("");
+    return `<section class="panel manage-panel">
+      <div class="panel-head"><div><h2>Managed thermostats</h2>
+        <small>Choose when Air Scheduler controls each thermostat. Save to apply changes. Disabled thermostats keep their current settings.</small>
+        <small>Removing a thermostat removes its segments and both seasons’ settings.</small>
+      </div></div>
+      <div class="manage-body">${this._entityPicker()}${rows}</div>
+    </section>${this._renderAtHome()}<div class="settings-note"><p>Turning off saves only the power state and keeps your draft. Turning on, season and Vacation changes save all edits immediately.</p><p>Summer and Winter each keep their own Home, Away, Sleep and Vacation settings. Turning Air Scheduler off leaves thermostats unchanged.</p></div>`;
   }
 
   _handleClick(event) {
@@ -950,7 +1071,12 @@ class AirSchedulerPanel extends HTMLElement {
     if (data.action === "reload") { this._loadConfig(); return; }
     if (!this._config) return;
     this._syncFormToConfig();
-    if (data.view) {
+    if (data.seasonToggle) {
+      const flags = this._config.seasonal_enabled[data.thermostat];
+      flags[data.seasonToggle] = !flags[data.seasonToggle];
+      button.setAttribute("aria-checked", String(flags[data.seasonToggle]));
+      this._markDirty();
+    } else if (data.view) {
       this._scheduleView = data.view;
       this._render();
     } else if (data.season) {
@@ -976,6 +1102,14 @@ class AirSchedulerPanel extends HTMLElement {
       this._removeEntity(data.removeEntity);
     } else {
       switch (data.action) {
+        case "at-home": {
+          const override = this._config.at_home;
+          override.enabled = !override.enabled;
+          button.setAttribute("aria-checked", String(override.enabled));
+          button.firstElementChild.textContent = override.enabled ? "On" : "Off";
+          this._markDirty();
+          break;
+        }
         case "revert": this._revertChanges(); break;
         case "undo": this._undoDelete(); break;
         case "save": this._saveConfig(); break;
@@ -1015,6 +1149,10 @@ class AirSchedulerPanel extends HTMLElement {
       this._markDirty();
       const heading = this._root.querySelector("[data-editor-heading]");
       if (heading && input.dataset.scheduleField === "name") heading.textContent = input.value;
+    } else if (input.id === "home-person") {
+      this._config.at_home.person = input.value;
+      this._root.querySelector("[data-home-status]").textContent = this._presenceStatus();
+      this._markDirty();
     } else if (input.id === "apply-on-start") {
       this._config.apply_on_start = input.checked;
       this._markDirty();
@@ -1107,19 +1245,16 @@ class AirSchedulerPanel extends HTMLElement {
       .power-switch {padding:5px 9px;border:0;background:transparent;gap:7px;}
       .switch-track {display:flex;align-items:center;width:32px;height:19px;background:var(--as-muted);border-radius:20px;padding:3px;}
       .switch-track>span {width:13px;height:13px;border-radius:50%;background:var(--as-surface);}
-      .power-switch[aria-checked=true] .switch-track {background:var(--as-accent);justify-content:flex-end;}
+      [role=switch][aria-checked=true] .switch-track {background:var(--as-accent);justify-content:flex-end;}
       main {max-width:1540px;margin:0 auto;padding:26px;}
       fieldset {border:0;padding:0;margin:0;min-width:0;}
       .heading {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;}
-      .subtitle {display:flex;align-items:center;gap:6px;color:var(--as-muted);font-size:12px;}
-      .status-dot {display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--as-accent);flex-shrink:0;}
-      .status-dot.paused {background:var(--as-muted);}
       .mode-controls {display:flex;gap:10px;flex-wrap:wrap;}
       .season-switch {display:flex;border:1px solid var(--as-line);border-radius:8px;padding:3px;gap:3px;background:var(--as-surface);}
       .season-switch button {border:0;background:transparent;min-height:32px;padding:6px 10px;color:var(--as-muted);}
       .season-switch button[aria-pressed=true] {color:var(--as-accent);background:var(--as-accent-bg);}
       .vacation-selected {background:var(--as-away);}
-      .tabs {display:flex;gap:24px;border-bottom:1px solid var(--as-line);margin-bottom:22px;}
+      .tabs {display:flex;gap:20px;border-bottom:1px solid var(--as-line);}
       .tabs button {background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 0;color:var(--as-muted);}
       .tabs button[aria-pressed=true] {color:var(--as-accent);border-bottom-color:var(--as-accent);}
       .room-layout {display:grid;grid-template-columns:clamp(164px,18cqi,220px) minmax(0,1fr);gap:16px;align-items:start;}
@@ -1234,8 +1369,25 @@ class AirSchedulerPanel extends HTMLElement {
       .entity-add {display:flex;align-items:flex-end;gap:10px;max-width:580px;margin-bottom:18px;}
       .entity-add .field {flex:1;min-width:0;margin:0;}
       .manage-body {padding:20px;}
-      .managed-row {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-top:1px solid var(--as-line);}
+      .at-home {display:grid;grid-template-columns:1fr minmax(160px,25%) auto;align-items:center;gap:18px;padding:16px 20px;margin-top:16px;}
+      .at-home .field {margin:0;min-width:0;}
+      .at-home small {display:block;margin-top:4px;}
+      .at-home button {min-width:88px;}
+      @container air-panel (max-width:620px) {
+        .at-home {grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:14px;}
+        .at-home>div {grid-column:1/-1;}
+      }
+      .managed-row {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;align-items:center;gap:12px;padding:16px 0;border-top:1px solid var(--as-line);}
       .managed-row>div {min-width:0;overflow-wrap:anywhere;}
+      .season-toggle {background:transparent;border:0;padding:6px;font-size:13px;}
+      .season-toggle[aria-checked=true] {color:var(--as-accent);}
+      @container air-panel (max-width:620px) {
+        .manage-body {padding:12px;}
+        .managed-row {grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;}
+        .managed-row>div {grid-column:1/-1;}
+        .managed-row button {padding-inline:3px;font-size:13px;}
+        .season-toggle {flex-direction:column;gap:4px;}
+      }
       .managed-row small {display:block;margin-top:4px;}
       .settings-note {margin-top:18px;color:var(--as-muted);font-size:12px;}
       .settings-note p {margin-bottom:7px;}
@@ -1245,6 +1397,10 @@ class AirSchedulerPanel extends HTMLElement {
         .week-block small {display:none;}
         main {padding:22px;}
       }
+      @container air-panel (min-width:761px) and (max-width:840px) {
+        .tabs {gap:14px;}
+        .tabs ha-icon {display:none;}
+      }
       @container air-panel (max-width:760px) {
         .topbar {padding:10px 14px;gap:7px;flex-wrap:wrap;}
         .topbar>strong {font-size:16px;}
@@ -1253,9 +1409,9 @@ class AirSchedulerPanel extends HTMLElement {
         .power-switch ha-icon {display:none;}
         main {padding:20px 14px;}
         h1 {font-size:24px;}
-        .heading {gap:16px;margin-bottom:20px;}
+        .heading {gap:12px;margin-bottom:16px;}
         .mode-controls {width:100%;justify-content:space-between;gap:8px;}
-        .tabs {gap:18px;}
+        .tabs {gap:12px;width:100%;justify-content:space-between;}
         .tabs button {font-size:13px;gap:5px;}
         .room-cards {display:none;}
         .mobile-room.field {display:block;margin-bottom:18px;}

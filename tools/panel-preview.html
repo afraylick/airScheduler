@@ -3,7 +3,7 @@
 <style>
 html,body{margin:0;height:100%;font-family:system-ui,sans-serif;background:#f4f6f8;color:#202e3c}body{display:flex;flex-direction:column}.preview-tools{padding:8px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;background:#e6f4f5;border-bottom:1px solid #ccdfe2}.preview-tools button{font:inherit;padding:6px 9px;border:1px solid #b5cdd0;background:white;border-radius:5px;cursor:pointer}.preview-tools>strong{margin-right:auto}air-scheduler-panel{flex:1;min-height:0}.dark{--primary-background-color:#11161c;--card-background-color:#1a222b;--primary-text-color:#e6edf4;--secondary-text-color:#a5b4c4;--divider-color:#33404d;color-scheme:dark}.dark .preview-tools{background:#173e46;color:#e6edf4}.dark .preview-tools button{background:#1a222b;color:#e6edf4;border-color:#33404d}
 </style></head><body>
-<div class="preview-tools"><strong>Local preview · Demo data · No Home Assistant connection</strong><button id="theme">Light / dark</button><button id="live">Simulate thermostat update</button><button id="fail">Fail next save</button><button id="reset">Reset demo</button><span id="audit" role="status"></span></div>
+<div class="preview-tools"><strong>Local preview · Demo data · No Home Assistant connection</strong><button id="theme">Light / dark</button><button id="live">Simulate thermostat update</button><button id="presence">Alex arrives</button><button id="fail">Fail next save</button><button id="reset">Reset demo</button><span id="audit" role="status"></span></div>
 <air-scheduler-panel></air-scheduler-panel>
 <script type="module">
 import '../custom_components/air_scheduler/frontend/air-scheduler-panel.js';
@@ -42,7 +42,15 @@ const hass={config:{unit_system:{temperature:'°F'},time_zone:'America/New_York'
  if(msg.type.endsWith('/profile/apply'))return {applied:true};
  throw new Error('Unsupported preview message');
 }};
+hass.states['person.alex']={state:'not_home',attributes:{friendly_name:'Alex'}};
+hass.states['person.sam']={state:'not_home',attributes:{friendly_name:'Sam'}};
 panel.hass=hass;
+document.querySelector('#presence').onclick=event=>{
+ const alex=hass.states['person.alex'];
+ alex.state=alex.state==='home'?'not_home':'home';
+ event.target.textContent=alex.state==='home'?'Alex leaves':'Alex arrives';
+ panel.hass={...hass};
+};
 document.querySelector('#theme').onclick=()=>{dark=!dark;document.body.classList.toggle('dark',dark);hass.themes.darkMode=dark;panel.hass={...hass};};
 document.querySelector('#live').onclick=()=>{updates++;hass.states['climate.downstairs'].attributes.current_temperature=71.2+updates/10;panel.hass={...hass};document.querySelector('#audit').textContent='Received a simulated state update';};
 document.querySelector('#fail').onclick=()=>{fail=true;document.querySelector('#audit').textContent='Next save will fail';};

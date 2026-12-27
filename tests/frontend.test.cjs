@@ -35,13 +35,41 @@ function panel() {
   return p;
 }
 (async () => {
+  const live = panel();
+  live._hass.config = { time_zone: 'America/New_York' };
+  const room = 'climate.room';
+  live._hass.states[room] = { state: 'cool', attributes: {
+    current_temperature: '<img src=x>', target_temp_step: '1" autofocus="true',
+  }};
+  assert.doesNotMatch(live._renderRooms(), /<img/);
+  assert.match(live._renderRooms(), /&lt;img src=x&gt;/);
+  assert.doesNotMatch(live._renderProfileCell('home', room), / autofocus="/);
+  const morning = live._config.schedules[0];
+  live._config.schedules.push(
+    { ...morning, days: ['sat'], time: '23:59', profile: 'sleep' },
+    { ...morning, time: '06:30:01', profile: 'away' },
+    { ...morning, time: '06:30:02', profile: 'home', enabled: false },
+  );
+  live._weekBlocksForEntity = () => { throw Error("Unexpected timeline rebuild"); };
+  const profileAt = date => live._scheduledProfiles(new Date(date)).get(room);
+  assert.equal(profileAt('2026-01-04T05:00:00Z'), 'sleep');
+  assert.equal(profileAt('2026-01-05T11:30:00Z'), 'home');
+  assert.equal(profileAt('2026-01-05T11:30:02Z'), 'away');
+  live._hass.config.time_zone = 'UTC';
+  assert.equal(profileAt('2026-01-05T06:30:00Z'), 'home');
+  live._config.schedules = [{ ...morning, entities: [] }];
+  live._normalizeConfig();
+  assert.equal(live._config.schedules.length, 0);
+  console.log('PASS: escaped thermostat data, time zones, week rollover, seconds and empty targets');
+
   const ui = panel();
   delete ui._render; // Exercise the real markup against the simulated config.
   ui.clientWidth = 980;
   ui._config.schedules.push({ ...ui._config.schedules[0], id: "night", profile: "sleep", time: "22:00" });
+  await ui._saveConfig();
   ui._render();
   const markup = () => ui._root.innerHTML.split('</style>').pop();
-  const click = dataset => ui._handleClick({ target: { closest: () => ({ dataset }) } });
+  const click = dataset => ui._handleClick({ target: { closest: () => ({ dataset, firstElementChild: {}, setAttribute() {} }) } });
   assert.match(markup(), /class="room-cards".*class="room-card"/);
   assert.match(markup(), /data-view="timeline" aria-pressed="true"/);
   assert.equal(markup().match(/class="lane"/g).length, 7);
@@ -59,7 +87,55 @@ function panel() {
   assert.equal(markup().match(/class="panel profile-card"/g).length, 4);
   click({ tab: 'manage' });
   assert.match(markup(), /data-remove-entity/);
+  assert.doesNotMatch(markup(), /Weekly scheduling|thermostats? unchanged ·/i);
+  assert.match(markup(), /data-remove-entity="climate.room"[^]*data-season-toggle="summer"[^]*data-season-toggle="winter"/);
+  assert.equal(ui._config.at_home.enabled, false);
+  assert.equal(ui._config.at_home.person, 'anyone');
+  assert.match(markup(), /No people configured/);
+  ui._hass.states['person.alex'] = { state: 'home', attributes: { friendly_name: 'Alex & Jo' } };
+  ui._hass.states['person.sam'] = { state: 'not_home' };
+  ui._render();
+  assert.match(markup(), /Alex &amp; Jo/);
+  click({ action: 'at-home' });
+  assert.equal(ui._config.at_home.enabled, true);
+  assert.equal(ui._someoneHome(), true);
+  const status = {};
+  ui._root.querySelector = sel => sel === '[data-home-status]' ? status : null;
+  ui._handleInput({ target: { id: 'home-person', dataset: {}, value: 'person.sam' } });
+  assert.equal(status.textContent, 'Away');
+  assert.equal(ui._someoneHome(), false);
+  await ui._saveConfig();
+  assert.equal(ui._savedConfig.at_home.person, 'person.sam');
+  delete ui._hass.states['person.sam'];
+  assert.match(ui._personOptions(), /person.sam .*unavailable/);
+  assert.equal(ui._someoneHome(), false);
+  click({ action: 'at-home' });
+  ui._revertChanges();
+  assert.equal(ui._config.at_home.enabled, true);
+  console.log('PASS: At Home toggle, person picker, unavailable people, Save and Revert');
+  const toggleSummer = () => click({ thermostat: 'climate.room', seasonToggle: 'summer' });
+  toggleSummer();
+  assert.equal(ui._dirty, true);
+  assert.equal(ui._config.seasonal_enabled['climate.room'].summer, false);
+  assert.equal(ui._config.seasonal_enabled['climate.room'].winter, true);
+  ui._revertChanges();
+  assert.equal(ui._enabledForSeason('climate.room'), true);
+  toggleSummer();
+  ui._removeEntity('climate.room');
+  assert.equal(ui._config.seasonal_enabled['climate.room'], undefined);
+  ui._undoDelete();
+  assert.equal(ui._enabledForSeason('climate.room'), false);
+  await ui._saveConfig();
+  assert.equal(ui._savedConfig.seasonal_enabled['climate.room'].summer, false);
   await ui._setControl('enabled', true);
+  assert.equal(ui._scheduleStatus('climate.room'), 'Off for summer');
+  ui._config.vacation_mode = true;
+  assert.equal(ui._validationError(), '');
+  ui._config.vacation_mode = false;
+  toggleSummer();
+  await ui._saveConfig();
+  assert.equal(ui._enabledForSeason('climate.room'), true);
+  console.log('PASS: thermostat season toggles, Revert, Undo, Save and Vacation validation');
   assert.doesNotMatch(markup(), /working-area paused/);
   const phone = panel();
   phone.clientWidth = 320;

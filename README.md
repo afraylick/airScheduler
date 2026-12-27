@@ -1,6 +1,6 @@
 # Air Scheduler
 
-Air Scheduler is a Home Assistant custom integration for applying Home, Away, and Sleep climate profiles to multiple thermostats on a schedule, with a persistent Vacation override for holding every thermostat at a static setting.
+Air Scheduler is a Home Assistant custom integration for applying Home, Away, and Sleep climate profiles to multiple thermostats on a schedule, with a persistent Vacation override for holding each enabled thermostat at a static setting.
 
 The scheduler runs in the backend, so schedules keep working even when no dashboard is open. The editor is a custom Home Assistant sidebar panel instead of the integration Configure dialog.
 
@@ -10,7 +10,7 @@ Install with HACS as a custom integration, then restart Home Assistant.
 
 Add the integration from **Settings > Devices & services > Add integration > Air Scheduler**.
 
-After setup, open **Air Scheduler** from the Home Assistant sidebar.
+After setup, open **Air Scheduler** from the Home Assistant sidebar. The panel, WebSocket commands and direct user calls to `set_config`, `reload` and `apply_profile` require administrator access. Home Assistant automations can still call the actions without a user context.
 
 Home Assistant 2026.3 or newer displays the included Air Scheduler logo in the integrations list, with optimized variants for light and dark themes.
 
@@ -20,7 +20,7 @@ The Timeline interface has three working areas:
 
 - **Schedule**: choose a thermostat on the left and select a block on the horizontal **Timeline** to edit it below. **Week** shows vertical day columns. Disabled segments appear below either view so you can edit or re-enable them. Phones open in Timeline and use a thermostat dropdown. Add, duplicate, disable or remove segments, then **Save** to activate edits.
 - **State settings**: edit Home, Away, Sleep and Vacation settings for the selected thermostat and season. HVAC and fan suggestions come from the entity. Preset mode and humidity are under Advanced settings.
-- **Thermostats**: add or remove managed `climate.*` entities. Removing a thermostat removes its schedule segments and both seasons’ settings when saved.
+- **Thermostats**: add or remove managed `climate.*` entities and choose which seasons each uses. Removing a thermostat removes its schedule segments and both seasons’ settings when saved.
 
 Thermostat cards show the current temperature and HVAC action from Home Assistant. The scheduled profile label is calculated from the weekly schedule in HA’s configured timezone; it does not claim that a thermostat has confirmed those settings. Live state updates preserve edits in progress. The panel follows the Home Assistant theme and keeps HA’s sidebar menu available on phones.
 
@@ -38,9 +38,17 @@ The master Off switch works independently of draft validation: it stops scheduli
 
 Summer and Winter share **one weekly schedule**. Each season stores independent Home, Away, Sleep and Vacation settings for every thermostat. For example, Home can cool to 74 in Summer and heat to 68 in Winter, at the same scheduled times.
 
+On **Thermostats**, use the **Summer** and **Winter** switches to the right of **Remove**, then select **Save**. Both switches default to on. You can turn off either season or both. Air Scheduler leaves that thermostat unchanged while disabled, including during Vacation, restarts and manual profile calls. Its schedules and settings stay editable. When the scheduler is on, re-enabling a thermostat for the current season applies its current scheduled profile or Vacation hold.
+
 The season control saves all pending edits and, while Air Scheduler is on, immediately applies the selected season’s currently scheduled profile (or Vacation settings if Vacation mode is on). Seasons are selected manually; they do not change automatically with the calendar.
 
 Upgrading copies existing profiles into both seasons independently, selects Summer, and leaves scheduling enabled. This preserves existing temperatures and HVAC modes; it does not automatically convert either season to heating or cooling. Customize each season in State settings.
+
+## At Home override
+
+In **Thermostats → At Home**, choose **Anyone** or a specific Home Assistant person, turn on the switch and select **Save**. The override is off by default. Anyone matches when at least one `person.*` entity reports `home`. Unknown, unavailable and missing people do not count as home.
+
+During a scheduled Away period, the first matching arrival applies the selected season’s Home settings to participating thermostats. When the last matching person leaves, Away resumes if still scheduled. Changing the selection or disabling the override also takes effect on save. The timeline retains the original schedule. Sleep, Vacation, manual profile calls and disabled thermostats are unaffected.
 
 ## Scheduler On / Off
 
@@ -52,7 +60,7 @@ While off, the workspace below the notice is dimmed and remains editable. Turnin
 
 ## Vacation Mode
 
-Configure the Vacation card for each season under **State settings**, then use **Vacation** in the panel header. Enabling it while Air Scheduler is on immediately applies each thermostat's selected-season Vacation settings, pauses scheduled profile changes, and persists across Home Assistant restarts. Turning Vacation off while Air Scheduler is on resumes the schedule and immediately applies the currently scheduled profile to each thermostat.
+Configure the Vacation card for each season under **State settings**, then use **Vacation** in the panel header. Enabling it while Air Scheduler is on immediately applies each enabled thermostat's selected-season Vacation settings, pauses scheduled profile changes, and persists across Home Assistant restarts. Turning Vacation off while Air Scheduler is on resumes the schedule and immediately applies the currently scheduled profile to each enabled thermostat.
 
 HVAC mode is selected from a dropdown. Only temperature fields that apply to the selected HVAC mode are shown and saved. Decimal steps and limits follow the entity when available. Fan mode uses suggestions from Home Assistant when available, but also accepts custom values.
 
@@ -79,11 +87,15 @@ Use the shared `schedules` array and the seasonal profile map. A complete two-th
 {
   "enabled": true,
   "season": "summer",
+  "at_home": {"enabled": false, "person": "anyone"},
   "apply_on_start": true,
   "vacation_mode": false,
   "entities": [
     "climate.bedroom"
   ],
+  "seasonal_enabled": {
+    "climate.bedroom": {"summer": true, "winter": false}
+  },
   "seasonal_profiles": {
     "summer": {
       "home": {
@@ -160,6 +172,8 @@ Use the shared `schedules` array and the seasonal profile map. A complete two-th
 }
 ```
 
+For a single person, replace `"anyone"` with their entity ID, such as `"person.alex"`.
+
 Configuration responses also contain `profiles`, an active-season projection retained for compatibility. When `seasonal_profiles` is supplied it is authoritative; edit that map, not the derived `profiles` projection. Legacy configs containing only `profiles` remain accepted and are copied into both seasons.
 
 ## Manual Override
@@ -174,6 +188,10 @@ entity_id:
 ```
 
 ## Upgrade Notes
+
+Version 0.5.2 adds the At Home override and per-thermostat Summer and Winter switches. Existing thermostats stay enabled for both seasons by default. Direct user calls to all three actions now require admin access. Restart Home Assistant and refresh the browser after updating.
+
+Unloading the last Air Scheduler entry stops timers and presence monitoring without changing the saved power switch. If a climate command fails during dispatch, check the Home Assistant log. The scheduler continues with the remaining thermostats and future events.
 
 Version 0.5.1 moves thermostats to the left of the horizontal Timeline, retains the vertical Week view, and dims the editable workspace while the scheduler is off. Restart Home Assistant and refresh the browser after updating.
 
@@ -192,6 +210,6 @@ Current panel builds schedule segments under each thermostat. Older schedule ent
 
 Run `python3 -m unittest discover -s tests -v`, `node tests/frontend.test.cjs` and `node --check custom_components/air_scheduler/frontend/air-scheduler-panel.js`.
 
-The scheduler tests load the real integration with fake HA clock, storage and services. They cover seasonal migration, profile selection, restart/off/Vacation behavior, timer callbacks, persistence failure and concurrent controls. They do not replace testing on a live HA installation.
+The scheduler tests load the real integration with fake HA clock, storage and services. They cover seasonal migration, profile selection, restart/off/Vacation behavior, timer callbacks, persistence failure, concurrent controls, admin registration, invalid drafts, service failures, unloading and the example configuration. They do not replace testing on a live HA installation.
 
 For a browser preview, run `python3 -m http.server 8767 --bind 127.0.0.1` from the repository and open `http://127.0.0.1:8767/tools/panel-preview.html`. This runs the production panel against demo data; it does not connect to HA or real thermostats. The preview includes theme, live-update and failed-save controls.

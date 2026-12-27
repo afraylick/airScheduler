@@ -1,6 +1,6 @@
 set_config:
   name: Set config
-  description: Replace the persisted configuration, including enabled, season, shared schedules and seasonal_profiles.
+  description: Replace the persisted configuration, including enabled, season, at_home, shared schedules, seasonal_enabled and seasonal_profiles.
   fields:
     config:
       required: true
@@ -9,7 +9,7 @@ set_config:
 
 apply_profile:
   name: Apply profile
-  description: Apply one profile from the selected season immediately. Reports an error while Air Scheduler is off.
+  description: Apply a profile immediately to thermostats enabled for the selected season. Reports an error while Air Scheduler is off.
   fields:
     profile:
       required: true
